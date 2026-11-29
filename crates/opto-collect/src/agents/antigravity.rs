@@ -98,22 +98,32 @@ impl Tracker {
         for (_, _, _, key, len, mut file) in changed {
             self.read(key, &mut file, len, usage);
         }
-        for (key, path, len) in rotated {
-            if self
-                .files
-                .get_mut(&key)
-                .is_some_and(|f| f.tail.pending(len))
-            {
-                continue;
-            }
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    self.files.remove(&key);
+        if !rotated.is_empty()
+            && let Some(_lock) = try_lock_dir(&self.dir)
+        {
+            for (key, path, len) in rotated {
+                if self
+                    .files
+                    .get_mut(&key)
+                    .is_some_and(|f| f.tail.pending(len))
+                {
+                    continue;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    self.files.remove(&key);
+                let matches_inode = fs::metadata(&path)
+                    .ok()
+                    .is_some_and(|md| (md.dev(), md.ino()) == key);
+                if !matches_inode {
+                    continue;
                 }
-                Err(_) => {}
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        self.files.remove(&key);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.files.remove(&key);
+                    }
+                    Err(_) => {}
+                }
             }
         }
         self.prune(newest);
@@ -221,7 +231,9 @@ impl Tracker {
         if !has_stale {
             return;
         }
-        let _lock = lock_dir(&self.dir);
+        let Some(_lock) = try_lock_dir(&self.dir) else {
+            return;
+        };
         self.files.retain(|&key, f| {
             if f.misses != 0 {
                 return true;
@@ -253,14 +265,14 @@ impl Tracker {
     }
 }
 
-fn lock_dir(dir: &Path) -> Option<File> {
+fn try_lock_dir(dir: &Path) -> Option<File> {
     let file = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(dir.join(".lock"))
         .ok()?;
-    file.lock().ok()?;
+    file.try_lock().ok()?;
     Some(file)
 }
 
