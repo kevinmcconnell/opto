@@ -572,6 +572,7 @@ mod tests {
             claude: Some(fixtures.join("agents/claude")),
             codex: Some(fixtures.join("agents/codex")),
             antigravity: Some(fixtures.join("agents/antigravity")),
+            antigravity_home: Some(fixtures.join("agents/antigravity-home")),
         });
         let mut s = Sampler::new(&fixtures.join("amd"), 100, agents);
         s.take(1000, 0).unwrap();
