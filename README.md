@@ -107,11 +107,14 @@ in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`):
 }
 ```
 
-**Antigravity CLI** works the same way. `make install` installs
-`opto-antigravity-statusline`, which saves each status line JSON payload under
-`~/.local/state/opto/antigravity/`, and `opto setup antigravity` adds it to
-`~/.gemini/antigravity-cli/settings.json` with `"stack_with_default": true` so
-Antigravity's built-in status line stays visible:
+**Antigravity** token usage needs no setup: the collector tails local
+transcripts under `~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`,
+covering interactive TUI, ACP, and headless (`-p`) sessions. For rate-limit
+quotas, `make install` installs `opto-antigravity-statusline`, which saves
+status line JSON payloads under `~/.local/state/opto/antigravity/`, and
+`opto setup antigravity` adds it to `~/.gemini/antigravity-cli/settings.json`
+with `"stack_with_default": true` so Antigravity's built-in status line stays
+visible:
 
 ```json
 {
@@ -135,7 +138,7 @@ runs, take the key out again if it still runs only opto's helper, and leave any
 other status line alone.
 
 The Claude Code rate-limit fields appear only on claude.ai Pro and Max
-subscriptions. Antigravity CLI reports status line updates in interactive TUI
+subscriptions. Antigravity CLI reports quota updates in interactive TUI
 sessions.
 
 ## Releasing

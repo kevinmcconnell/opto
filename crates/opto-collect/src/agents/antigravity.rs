@@ -4,59 +4,110 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use opto_core::SensorKind;
+
 use super::tail::Tail;
 use super::{Quota, Usage, json};
 
 const KEEP_BEHIND_NEWEST: Duration = Duration::from_secs(2 * 86400);
+const PRODUCT_DIRS: [&str; 3] = ["antigravity-cli", "antigravity", "antigravity-ide"];
+const TRANSCRIPT_SUFFIX: &str = ".system_generated/logs/transcript.jsonl";
 
 type FileKey = (u64, u64);
 
-#[derive(Clone, Copy)]
-struct SessionTotals {
-    input: u64,
-    output: u64,
-}
-
 pub struct Tracker {
-    dir: PathBuf,
-    files: HashMap<FileKey, FileState>,
-    sessions: HashMap<String, SessionTotals>,
+    status_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    status_files: HashMap<FileKey, StatusFile>,
+    transcripts: HashMap<PathBuf, TranscriptFile>,
     buf: Vec<u8>,
     primed: bool,
 }
 
-struct FileState {
+struct StatusFile {
     path: PathBuf,
     tail: Tail,
     mtime: SystemTime,
     misses: u8,
 }
 
+struct TranscriptFile {
+    key: FileKey,
+    tail: Tail,
+    mtime: SystemTime,
+    max_step: Option<i64>,
+    seen: bool,
+}
+
 impl Tracker {
-    pub fn new(dir: &Path) -> Self {
+    pub fn new(status_dir: Option<&Path>, home_dir: Option<&Path>) -> Self {
         Tracker {
-            dir: dir.to_path_buf(),
-            files: HashMap::new(),
-            sessions: HashMap::new(),
+            status_dir: status_dir.map(Path::to_path_buf),
+            home_dir: home_dir.map(Path::to_path_buf),
+            status_files: HashMap::new(),
+            transcripts: HashMap::new(),
             buf: Vec::new(),
             primed: false,
         }
     }
 
     pub fn active(&self) -> bool {
-        self.dir.is_dir()
+        self.status_dir.as_deref().is_some_and(Path::is_dir) || self.brain_dirs().next().is_some()
     }
 
-    pub fn describe(&self) -> String {
-        format!("{}/*.jsonl", self.dir.display())
+    pub fn describe(&self, kind: SensorKind) -> String {
+        match kind {
+            SensorKind::Quota => self
+                .status_dir
+                .as_ref()
+                .map(|d| format!("{}/*.jsonl", d.display()))
+                .unwrap_or_default(),
+            SensorKind::Tokens => {
+                let dirs: Vec<String> = self
+                    .brain_dirs()
+                    .map(|d| format!("{}/*/{TRANSCRIPT_SUFFIX}", d.display()))
+                    .collect();
+                if !dirs.is_empty() {
+                    dirs.join(", ")
+                } else {
+                    self.home_dir
+                        .as_ref()
+                        .map(|d| {
+                            format!(
+                                "{}/antigravity-cli/brain/*/{TRANSCRIPT_SUFFIX}",
+                                d.display()
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+            }
+            _ => String::new(),
+        }
     }
 
     pub fn poll(&mut self, usage: &mut Usage) {
-        for f in self.files.values_mut() {
+        self.poll_status(usage);
+        self.poll_transcripts(usage);
+        self.primed = true;
+    }
+
+    fn brain_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.home_dir.iter().flat_map(|home| {
+            PRODUCT_DIRS
+                .into_iter()
+                .map(move |name| home.join(name).join("brain"))
+                .filter(|d| d.is_dir())
+        })
+    }
+
+    fn poll_status(&mut self, usage: &mut Usage) {
+        let Some(dir) = self.status_dir.clone() else {
+            return;
+        };
+        for f in self.status_files.values_mut() {
             f.misses = f.misses.saturating_add(1);
         }
-        let Ok(rd) = fs::read_dir(&self.dir) else {
-            self.primed = true;
+        let Ok(rd) = fs::read_dir(&dir) else {
             return;
         };
         let mut changed: Vec<(bool, SystemTime, PathBuf, FileKey, u64, File)> = Vec::new();
@@ -72,7 +123,7 @@ impl Tracker {
             };
             newest = newest.max(Some(mtime));
             let primed = self.primed;
-            let state = self.files.entry(key).or_insert_with(|| FileState {
+            let state = self.status_files.entry(key).or_insert_with(|| StatusFile {
                 path: path.clone(),
                 tail: if primed {
                     Tail::from_start()
@@ -93,17 +144,22 @@ impl Tracker {
                 rotated.push((key, path, len));
             }
         }
-        self.files.retain(|_, f| f.misses < 2);
+        self.status_files.retain(|_, f| f.misses < 2);
         changed.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         for (_, _, _, key, len, mut file) in changed {
-            self.read(key, &mut file, len, usage);
+            let Some(state) = self.status_files.get_mut(&key) else {
+                continue;
+            };
+            state.tail.read_file(&mut file, len, &mut self.buf, |doc| {
+                read_quota(doc, usage);
+            });
         }
         if !rotated.is_empty()
-            && let Some(_lock) = try_lock_dir(&self.dir)
+            && let Some(_lock) = try_lock_dir(&dir)
         {
             for (key, path, len) in rotated {
                 if self
-                    .files
+                    .status_files
                     .get_mut(&key)
                     .is_some_and(|f| f.tail.pending(len))
                 {
@@ -117,112 +173,21 @@ impl Tracker {
                 }
                 match fs::remove_file(&path) {
                     Ok(()) => {
-                        self.files.remove(&key);
+                        self.status_files.remove(&key);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        self.files.remove(&key);
+                        self.status_files.remove(&key);
                     }
                     Err(_) => {}
                 }
             }
         }
-        self.prune(newest);
-        self.primed = true;
+        self.prune_status(&dir, newest);
     }
 
-    fn read(&mut self, key: FileKey, file: &mut File, len: u64, usage: &mut Usage) {
-        let Some(state) = self.files.get_mut(&key) else {
-            return;
-        };
-        let count_tokens = self.primed;
-        let sessions = &mut self.sessions;
-        state.tail.read_file(file, len, &mut self.buf, |doc| {
-            if let Some(quota) = json::value(doc, "quota") {
-                json::object_entries(quota, |bucket, entry| {
-                    if json::value(entry, "disabled") == Some(b"true") {
-                        return;
-                    }
-                    let Some(remaining) = json::number(entry, "remaining_fraction") else {
-                        return;
-                    };
-                    if !remaining.is_finite() {
-                        return;
-                    }
-                    let Ok(bucket_name) = std::str::from_utf8(bucket) else {
-                        return;
-                    };
-                    let used_percent = (1.0 - remaining.clamp(0.0, 1.0)) * 100.0;
-                    let resets_at = json::string(entry, "reset_time")
-                        .and_then(parse_rfc3339)
-                        .filter(|&ts| ts > 0);
-                    usage.set_quota(
-                        &bucket_label(bucket_name),
-                        Quota {
-                            used_percent,
-                            resets_at,
-                        },
-                    );
-                });
-            }
-            let Some(sid) = session_id(doc) else {
-                return;
-            };
-            if let Some(context) = json::value(doc, "context_window") {
-                let cur_usage = json::value(context, "current_usage").filter(|v| *v != b"null");
-                let cur_out = cur_usage
-                    .and_then(|u| json::integer(u, "output_tokens"))
-                    .and_then(|v| u64::try_from(v).ok())
-                    .unwrap_or(0);
-                let cur_in = cur_usage
-                    .map(|u| {
-                        let count = |k| json::integer(u, k).unwrap_or(0).max(0) as u64;
-                        count("input_tokens")
-                            + count("cache_creation_input_tokens")
-                            + count("cache_read_input_tokens")
-                    })
-                    .unwrap_or(0);
-                let total_in = json::integer(context, "total_input_tokens")
-                    .and_then(|v| u64::try_from(v).ok())
-                    .unwrap_or(0);
-                if let Some(total_out) = json::integer(context, "total_output_tokens")
-                    .and_then(|v| u64::try_from(v).ok())
-                {
-                    let prev = sessions.get(sid).copied();
-                    if count_tokens {
-                        let out_delta = match prev {
-                            Some(p) => total_out.checked_sub(p.output).filter(|&d| d > 0),
-                            None if total_out > 0 && cur_out > 0 && total_out == cur_out => {
-                                Some(total_out)
-                            }
-                            None => None,
-                        };
-                        if let Some(out) = out_delta {
-                            usage.add_tokens(cur_in, out);
-                        } else if cur_in > 0 {
-                            let input_only = match prev {
-                                Some(p) => total_out == p.output && total_in > p.input,
-                                None => total_out == 0 && total_in > 0 && cur_out == 0,
-                            };
-                            if input_only {
-                                usage.add_tokens(cur_in, 0);
-                            }
-                        }
-                    }
-                    sessions.insert(
-                        sid.to_string(),
-                        SessionTotals {
-                            input: total_in,
-                            output: total_out,
-                        },
-                    );
-                }
-            }
-        });
-    }
-
-    fn prune(&mut self, newest: Option<SystemTime>) {
+    fn prune_status(&mut self, dir: &Path, newest: Option<SystemTime>) {
         let Some(newest) = newest else { return };
-        let has_stale = self.files.values().any(|f| {
+        let has_stale = self.status_files.values().any(|f| {
             f.misses == 0
                 && newest
                     .duration_since(f.mtime)
@@ -231,10 +196,10 @@ impl Tracker {
         if !has_stale {
             return;
         }
-        let Some(_lock) = try_lock_dir(&self.dir) else {
+        let Some(_lock) = try_lock_dir(dir) else {
             return;
         };
-        self.files.retain(|&key, f| {
+        self.status_files.retain(|&key, f| {
             if f.misses != 0 {
                 return true;
             }
@@ -263,17 +228,132 @@ impl Tracker {
             }
         });
     }
+
+    fn poll_transcripts(&mut self, usage: &mut Usage) {
+        let brain_dirs: Vec<PathBuf> = self.brain_dirs().collect();
+        if brain_dirs.is_empty() {
+            return;
+        }
+        for f in self.transcripts.values_mut() {
+            f.seen = false;
+        }
+        let mut changed: Vec<(SystemTime, PathBuf, u64, File)> = Vec::new();
+        for brain in brain_dirs {
+            let Ok(rd) = fs::read_dir(&brain) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path().join(TRANSCRIPT_SUFFIX);
+                let Some((file, key, mtime, len)) = open_file(&path) else {
+                    continue;
+                };
+                let primed = self.primed;
+                let state =
+                    self.transcripts
+                        .entry(path.clone())
+                        .or_insert_with(|| TranscriptFile {
+                            key,
+                            tail: if primed {
+                                Tail::from_start()
+                            } else {
+                                Tail::from_end(len)
+                            },
+                            mtime,
+                            max_step: None,
+                            seen: false,
+                        });
+                if state.key != key {
+                    state.key = key;
+                    state.tail = Tail::from_start();
+                } else if state.mtime != mtime && !state.tail.pending(len) {
+                    state.tail = Tail::from_start();
+                }
+                state.mtime = mtime;
+                state.seen = true;
+                if state.tail.pending(len) {
+                    changed.push((mtime, path, len, file));
+                }
+            }
+        }
+        self.transcripts.retain(|path, f| {
+            f.seen
+                || !matches!(
+                    fs::metadata(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+        });
+        changed.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let count_tokens = self.primed;
+        for (_, path, len, mut file) in changed {
+            let Some(state) = self.transcripts.get_mut(&path) else {
+                continue;
+            };
+            let max_step = &mut state.max_step;
+            state.tail.read_file(&mut file, len, &mut self.buf, |line| {
+                read_transcript_line(line, max_step, count_tokens, usage);
+            });
+        }
+    }
 }
 
-fn try_lock_dir(dir: &Path) -> Option<File> {
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join(".lock"))
-        .ok()?;
-    file.try_lock().ok()?;
-    Some(file)
+fn read_quota(doc: &[u8], usage: &mut Usage) {
+    let Some(quota) = json::value(doc, "quota") else {
+        return;
+    };
+    json::object_entries(quota, |bucket, entry| {
+        if json::value(entry, "disabled") == Some(b"true") {
+            return;
+        }
+        let Some(remaining) = json::number(entry, "remaining_fraction") else {
+            return;
+        };
+        if !remaining.is_finite() {
+            return;
+        }
+        let Ok(bucket_name) = std::str::from_utf8(bucket) else {
+            return;
+        };
+        let used_percent = (1.0 - remaining.clamp(0.0, 1.0)) * 100.0;
+        let resets_at = json::string(entry, "reset_time")
+            .and_then(parse_rfc3339)
+            .filter(|&ts| ts > 0);
+        usage.set_quota(
+            &bucket_label(bucket_name),
+            Quota {
+                used_percent,
+                resets_at,
+            },
+        );
+    });
+}
+
+fn read_transcript_line(
+    line: &[u8],
+    max_step: &mut Option<i64>,
+    count_tokens: bool,
+    usage: &mut Usage,
+) {
+    let Some(step) = json::integer(line, "step_index") else {
+        return;
+    };
+    let is_new = max_step.is_none_or(|prev| step > prev);
+    if !is_new {
+        return;
+    }
+    let done = json::string(line, "status").is_none_or(|s| s == b"DONE");
+    if !done {
+        return;
+    }
+    *max_step = Some(step);
+    if !count_tokens || json::string(line, "type") != Some(b"PLANNER_RESPONSE") {
+        return;
+    }
+    let count = |k| json::integer(line, k).unwrap_or(0).max(0) as u64;
+    let input = count("input_tokens") + count("cache_read_tokens") + count("cache_creation_tokens");
+    let output = count("output_tokens");
+    if input > 0 || output > 0 {
+        usage.add_tokens(input, output);
+    }
 }
 
 fn open_file(path: &Path) -> Option<(File, FileKey, SystemTime, u64)> {
@@ -288,11 +368,15 @@ fn is_rotated(path: &Path) -> bool {
         .is_some_and(|n| n.ends_with(".old.jsonl"))
 }
 
-fn session_id(doc: &[u8]) -> Option<&str> {
-    json::string(doc, "session_id")
-        .filter(|s| !s.is_empty())
-        .or_else(|| json::string(doc, "conversation_id").filter(|s| !s.is_empty()))
-        .and_then(|s| std::str::from_utf8(s).ok())
+fn try_lock_dir(dir: &Path) -> Option<File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".lock"))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
 }
 
 fn bucket_label(key: &str) -> String {
@@ -400,9 +484,9 @@ mod tests {
             .collect()
     }
 
-    fn status(total_out: u64, cur_in: u64, cache_read: u64, cur_out: u64, quota: &str) -> String {
+    fn planner_line(step: i64, input: u64, cache_read: u64, output: u64) -> String {
         format!(
-            r#"{{"session_id":"s2","context_window":{{"total_input_tokens":1000,"total_output_tokens":{total_out},"current_usage":{{"input_tokens":{cur_in},"output_tokens":{cur_out},"cache_creation_input_tokens":0,"cache_read_input_tokens":{cache_read}}}}}{quota}}}"#
+            r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-29T13:44:04Z","model":"gemini-4-neon-high","input_tokens":{input},"cache_read_tokens":{cache_read},"output_tokens":{output},"content":"ok"}}"#
         )
     }
 
@@ -436,7 +520,10 @@ mod tests {
 
     #[test]
     fn startup_reads_the_latest_quota_but_not_tokens() {
-        let mut t = Tracker::new(&fixture("antigravity"));
+        let mut t = Tracker::new(
+            Some(&fixture("antigravity")),
+            Some(&fixture("antigravity-home")),
+        );
         assert!(t.active());
         let mut u = Usage::default();
         t.poll(&mut u);
@@ -455,33 +542,49 @@ mod tests {
     }
 
     #[test]
-    fn counts_each_response_once_and_updates_quota() {
-        let scratch = Scratch::copy_of("antigravity");
-        let mut t = Tracker::new(&scratch.0);
+    fn counts_transcript_responses_and_updates_quota() {
+        let status_dir = Scratch::copy_of("antigravity");
+        let home_dir = Scratch::copy_of("antigravity-home");
+        let mut t = Tracker::new(Some(&status_dir.0), Some(&home_dir.0));
         let mut u = Usage::default();
         t.poll(&mut u);
 
-        let other = scratch.0.join("s2.jsonl");
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&other)
-            .unwrap();
+        let existing = home_dir
+            .0
+            .join("antigravity-cli/brain/37c7776a-fixture")
+            .join(TRANSCRIPT_SUFFIX);
+        let mut f = fs::OpenOptions::new().append(true).open(&existing).unwrap();
         writeln!(
             f,
-            r#"{{"session_id":"s2","context_window":{{"total_input_tokens":0,"total_output_tokens":0,"current_usage":null}}}}"#
+            r#"{{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"tool output with \"type\":\"PLANNER_RESPONSE\" and \"input_tokens\":999"}}"#
         )
         .unwrap();
-        writeln!(f, "{}", status(77, 11_527, 0, 77, "")).unwrap();
-        writeln!(f, "{}", status(77, 11_527, 0, 77, "")).unwrap();
-        writeln!(f, "{}", status(88, 2_218, 9_470, 11, "")).unwrap();
-        t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (23_215, 88));
+        writeln!(f, "{}", planner_line(5, 2_000, 10_000, 40)).unwrap();
 
-        let quota = r#","quota":{"gemini-5h":{"remaining_fraction":0.7,"reset_time":"2026-11-29T18:00:00Z"},"disabled-bucket":{"remaining_fraction":0.1,"disabled":true}}"#;
-        writeln!(f, "{}", status(100, 1_000, 500, 12, quota)).unwrap();
+        let new_conv = home_dir
+            .0
+            .join("antigravity-cli/brain/new-conv")
+            .join(TRANSCRIPT_SUFFIX);
+        fs::create_dir_all(new_conv.parent().unwrap()).unwrap();
+        fs::write(
+            &new_conv,
+            format!(
+                "{}\n{}\n",
+                planner_line(1, 5_000, 0, 60),
+                planner_line(1, 5_000, 0, 60)
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            status_dir.0.join("quota.jsonl"),
+            r#"{"quota":{"gemini-5h":{"remaining_fraction":0.7,"reset_time":"2026-11-29T18:00:00Z"},"disabled-bucket":{"remaining_fraction":0.1,"disabled":true}}}
+"#,
+        )
+        .unwrap();
+
         t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (24_715, 100));
+        assert_eq!((u.input_tokens, u.output_tokens), (17_000, 100));
         assert_eq!(
             windows(&u),
             vec![
@@ -494,148 +597,122 @@ mod tests {
     }
 
     #[test]
-    fn resumed_unseen_session_baselines_without_counting_old_tokens() {
-        let scratch = Scratch::copy_of("antigravity");
-        let mut t = Tracker::new(&scratch.0);
+    fn ignores_rewritten_transcript_history_already_seen() {
+        let home_dir = Scratch::copy_of("antigravity-home");
+        let mut t = Tracker::new(None, Some(&home_dir.0));
         let mut u = Usage::default();
-        t.poll(&mut u);
-
-        let resumed = scratch.0.join("resumed.jsonl");
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&resumed)
-            .unwrap();
-        writeln!(f, "{}", status(5_000, 12_000, 3_000, 23, "")).unwrap();
         t.poll(&mut u);
         assert_eq!((u.input_tokens, u.output_tokens), (0, 0));
 
-        writeln!(f, "{}", status(5_040, 1_000, 14_000, 40, "")).unwrap();
-        t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (15_000, 40));
-    }
-
-    #[test]
-    fn unidentified_payloads_update_quota_without_counting_tokens() {
-        let scratch = Scratch::copy_of("antigravity");
-        let mut t = Tracker::new(&scratch.0);
-        let mut u = Usage::default();
-        t.poll(&mut u);
-
-        let unknown = scratch.0.join("unknown.jsonl");
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&unknown)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"session_id":"","conversation_id":"","context_window":{{"total_output_tokens":100,"current_usage":{{"input_tokens":500,"output_tokens":100}}}},"quota":{{"gemini-5h":{{"remaining_fraction":0.6,"reset_time":"2026-11-29T18:00:00Z"}}}}}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"session_id":"","context_window":{{"total_output_tokens":500,"current_usage":{{"input_tokens":800,"output_tokens":50}}}},"quota":{{"gemini-5h":{{"remaining_fraction":0.5,"reset_time":"2026-11-29T18:00:00Z"}}}}}}"#
+        let path = home_dir
+            .0
+            .join("antigravity-cli/brain/37c7776a-fixture")
+            .join(TRANSCRIPT_SUFFIX);
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                planner_line(3, 2_218, 9_470, 11),
+                planner_line(4, 1_000, 5_000, 25)
+            ),
         )
         .unwrap();
         t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (0, 0));
-        assert_eq!(
-            windows(&u),
-            vec![
-                ("3p 5h", 0.0),
-                ("3p 7d", 0.0),
-                ("gemini 5h", 50.0),
-                ("gemini 7d", 8.5),
-            ]
-        );
+        assert_eq!((u.input_tokens, u.output_tokens), (6_000, 25));
+
+        let replacement = path.with_extension("tmp");
+        fs::write(
+            &replacement,
+            format!(
+                "{}\n{}\n",
+                planner_line(4, 1_000, 5_000, 25),
+                planner_line(5, 300, 700, 10)
+            ),
+        )
+        .unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        t.poll(&mut u);
+        assert_eq!((u.input_tokens, u.output_tokens), (7_000, 35));
     }
 
     #[test]
-    fn rotated_session_drains_unread_records_before_replacement() {
-        let scratch = Scratch::copy_of("antigravity");
-        let mut t = Tracker::new(&scratch.0);
+    fn counts_first_usage_when_dirs_appear_after_startup() {
+        let base =
+            std::env::temp_dir().join(format!("opto-antigravity-late-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let status_dir = base.join("state");
+        let home_dir = base.join("gemini");
+        let mut t = Tracker::new(Some(&status_dir), Some(&home_dir));
+        let mut u = Usage::default();
+        t.poll(&mut u);
+        assert!(!t.active());
+
+        let transcript = home_dir
+            .join("antigravity-cli/brain/c1")
+            .join(TRANSCRIPT_SUFFIX);
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, format!("{}\n", planner_line(1, 11_527, 0, 77))).unwrap();
+
+        t.poll(&mut u);
+        assert!(t.active());
+        assert_eq!((u.input_tokens, u.output_tokens), (11_527, 77));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rotated_quota_log_drains_before_replacement() {
+        let status_dir = Scratch::copy_of("antigravity");
+        let mut t = Tracker::new(Some(&status_dir.0), None);
         let mut u = Usage::default();
         t.poll(&mut u);
 
-        let active = scratch.0.join("s2.jsonl");
-        let old = scratch.0.join("s2.old.jsonl");
+        let active = status_dir.0.join("quota.jsonl");
+        let old = status_dir.0.join("quota.old.jsonl");
         let mut f = fs::OpenOptions::new()
             .append(true)
             .create(true)
             .open(&active)
             .unwrap();
-        writeln!(f, "{}", status(100, 5_000, 0, 100, "")).unwrap();
+        writeln!(
+            f,
+            r#"{{"quota":{{"gemini-5h":{{"remaining_fraction":0.8,"reset_time":"2026-11-29T18:00:00Z"}}}}}}"#
+        )
+        .unwrap();
         t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (5_000, 100));
 
-        writeln!(f, "{}", status(120, 2_000, 1_000, 20, "")).unwrap();
+        writeln!(
+            f,
+            r#"{{"quota":{{"3p-5h":{{"remaining_fraction":0.6,"reset_time":"2026-11-29T18:00:00Z"}}}}}}"#
+        )
+        .unwrap();
         drop(f);
         fs::rename(&active, &old).unwrap();
-        fs::write(&active, format!("{}\n", status(150, 1_000, 4_000, 30, ""))).unwrap();
+        fs::write(
+            &active,
+            r#"{"quota":{"gemini-5h":{"remaining_fraction":0.7,"reset_time":"2026-11-29T18:00:00Z"}}}
+"#,
+        )
+        .unwrap();
 
         t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (13_000, 150));
+        assert_eq!(
+            windows(&u),
+            vec![
+                ("3p 5h", 40.0),
+                ("3p 7d", 0.0),
+                ("gemini 5h", 30.0),
+                ("gemini 7d", 8.5),
+            ]
+        );
         assert!(!old.exists());
     }
 
     #[test]
-    fn counts_input_only_updates_when_output_tokens_do_not_increase() {
-        let scratch = Scratch::copy_of("antigravity");
-        let mut t = Tracker::new(&scratch.0);
-        let mut u = Usage::default();
-        t.poll(&mut u);
-
-        let path = scratch.0.join("s3.jsonl");
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&path)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"session_id":"s3","context_window":{{"total_input_tokens":1000,"total_output_tokens":50,"current_usage":{{"input_tokens":1000,"output_tokens":50}}}}}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"session_id":"s3","context_window":{{"total_input_tokens":1800,"total_output_tokens":50,"current_usage":{{"input_tokens":800,"output_tokens":0}}}}}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"session_id":"s3","context_window":{{"total_input_tokens":1800,"total_output_tokens":50,"current_usage":{{"input_tokens":800,"output_tokens":0}}}}}}"#
-        )
-        .unwrap();
-        t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (1_800, 50));
-    }
-
-    #[test]
-    fn counts_first_usage_when_dir_appears_after_startup() {
-        let dir =
-            std::env::temp_dir().join(format!("opto-antigravity-late-dir-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let mut t = Tracker::new(&dir);
-        let mut u = Usage::default();
-        t.poll(&mut u);
-        assert!(!t.active());
-
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("s2.jsonl"),
-            format!("{}\n", status(77, 11_527, 0, 77, "")),
-        )
-        .unwrap();
-        t.poll(&mut u);
-        assert!(t.active());
-        assert_eq!((u.input_tokens, u.output_tokens), (11_527, 77));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn missing_dir_is_inactive_and_harmless() {
-        let mut t = Tracker::new(Path::new("/nonexistent/opto/antigravity"));
+    fn missing_dirs_are_inactive_and_harmless() {
+        let mut t = Tracker::new(
+            Some(Path::new("/nonexistent/opto/antigravity")),
+            Some(Path::new("/nonexistent/gemini")),
+        );
         assert!(!t.active());
         let mut u = Usage::default();
         t.poll(&mut u);

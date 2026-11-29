@@ -239,7 +239,7 @@ fn list_sensors(root: &Path) {
                 format!("{} cpus, cpufreq/scaling_cur_freq", d.core_freqs.len())
             }
             Reading::Quota { agent, .. } | Reading::Tokens { agent, .. } => {
-                agents.describe(*agent).unwrap_or_default()
+                agents.describe(*agent, s.kind).unwrap_or_default()
             }
         };
         println!(

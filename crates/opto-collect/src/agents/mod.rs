@@ -87,6 +87,7 @@ pub struct AgentDirs {
     pub claude: Option<PathBuf>,
     pub codex: Option<PathBuf>,
     pub antigravity: Option<PathBuf>,
+    pub antigravity_home: Option<PathBuf>,
 }
 
 impl AgentDirs {
@@ -102,6 +103,7 @@ impl AgentDirs {
             claude: Some(state_home.join("opto/claude")),
             codex: Some(env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))),
             antigravity: Some(state_home.join("opto/antigravity")),
+            antigravity_home: Some(home.join(".gemini")),
         }
     }
 }
@@ -115,10 +117,17 @@ pub struct Agents {
 
 impl Agents {
     pub fn new(dirs: &AgentDirs) -> Self {
+        let antigravity =
+            (dirs.antigravity.is_some() || dirs.antigravity_home.is_some()).then(|| {
+                antigravity::Tracker::new(
+                    dirs.antigravity.as_deref(),
+                    dirs.antigravity_home.as_deref(),
+                )
+            });
         let mut agents = Agents {
             claude: dirs.claude.as_deref().map(claude::Tracker::new),
             codex: dirs.codex.as_deref().map(codex::Tracker::new),
-            antigravity: dirs.antigravity.as_deref().map(antigravity::Tracker::new),
+            antigravity,
             usage: Default::default(),
         };
         agents.poll();
@@ -138,11 +147,11 @@ impl Agents {
         &self.usage[agent as usize]
     }
 
-    pub fn describe(&self, agent: Agent) -> Option<String> {
+    pub fn describe(&self, agent: Agent, kind: SensorKind) -> Option<String> {
         match agent {
             Agent::Claude => self.claude.as_ref().map(|t| t.describe()),
             Agent::Codex => self.codex.as_ref().map(|t| t.describe()),
-            Agent::Antigravity => self.antigravity.as_ref().map(|t| t.describe()),
+            Agent::Antigravity => self.antigravity.as_ref().map(|t| t.describe(kind)),
         }
     }
 
@@ -293,6 +302,7 @@ mod tests {
             claude: Some(fixture("claude")),
             codex: Some(fixture("codex")),
             antigravity: Some(fixture("antigravity")),
+            antigravity_home: Some(fixture("antigravity-home")),
         });
         let q = |agent, w| agents.quota(agent, w, 0).unwrap();
         assert_eq!(q(Agent::Codex, 0), 90.0);
@@ -346,6 +356,7 @@ mod tests {
             claude: None,
             codex: Some(scratch.0.clone()),
             antigravity: None,
+            antigravity_home: None,
         });
         assert_eq!(agents.source_count(), 4);
         assert_eq!(agents.sources().len(), 4);
@@ -367,6 +378,7 @@ mod tests {
             claude: Some("/nonexistent/claude".into()),
             codex: None,
             antigravity: Some("/nonexistent/antigravity".into()),
+            antigravity_home: Some("/nonexistent/gemini".into()),
         });
         assert!(agents.sources().is_empty());
         assert!(Agents::new(&AgentDirs::default()).sources().is_empty());
