@@ -37,10 +37,50 @@ pub fn integer(buf: &[u8], key: &str) -> Option<i64> {
     }
 }
 
+pub fn object_entries<'a>(buf: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) {
+    let rest = skip_ws(buf);
+    let Some((b'{', mut rest)) = rest.split_first() else {
+        return;
+    };
+    loop {
+        rest = skip_ws(rest);
+        match rest.first() {
+            None | Some(b'}') => return,
+            Some(b'"') => {}
+            _ => return,
+        }
+        let klen = string_len(rest);
+        if klen < 2 || rest[klen - 1] != b'"' {
+            return;
+        }
+        let key = &rest[1..klen - 1];
+        rest = skip_ws(&rest[klen..]);
+        let Some((b':', after_colon)) = rest.split_first() else {
+            return;
+        };
+        rest = skip_ws(after_colon);
+        let vlen = value_len(rest);
+        if vlen == 0 {
+            return;
+        }
+        f(key, &rest[..vlen]);
+        rest = skip_ws(&rest[vlen..]);
+        match rest.first() {
+            Some(b',') => rest = &rest[1..],
+            _ => return,
+        }
+    }
+}
+
 fn find_key(buf: &[u8], key: &str) -> Option<usize> {
     let k = key.as_bytes();
-    buf.windows(k.len() + 2)
-        .position(|w| w[0] == b'"' && w[w.len() - 1] == b'"' && &w[1..w.len() - 1] == k)
+    buf.windows(k.len() + 2).enumerate().position(|(i, w)| {
+        w[0] == b'"' && w[w.len() - 1] == b'"' && &w[1..w.len() - 1] == k && !is_escaped(buf, i)
+    })
+}
+
+fn is_escaped(buf: &[u8], pos: usize) -> bool {
+    buf[..pos].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
 fn skip_ws(buf: &[u8]) -> &[u8] {
@@ -135,5 +175,34 @@ mod tests {
         let _ = value(cut, "payload");
         let _ = value(cut, "rate_limits");
         assert_eq!(value(b"{\"a\":", "a"), Some(&b""[..]));
+    }
+
+    #[test]
+    fn iterates_top_level_object_entries() {
+        let obj = br#"{"a": {"nested": 1}, "b": [1, 2], "c": "x\"y"}"#;
+        let mut entries = Vec::new();
+        object_entries(obj, |k, v| {
+            entries.push((
+                std::str::from_utf8(k).unwrap().to_string(),
+                std::str::from_utf8(v).unwrap().to_string(),
+            ));
+        });
+        assert_eq!(
+            entries,
+            vec![
+                ("a".into(), r#"{"nested": 1}"#.into()),
+                ("b".into(), "[1, 2]".into()),
+                ("c".into(), r#""x\"y""#.into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_escaped_keys_inside_strings() {
+        let doc = br#"{"conversation_title":"Check \"quota\": 1","quota":{"gemini-5h":{"remaining_fraction":0.5}}}"#;
+        assert_eq!(
+            value(doc, "quota"),
+            Some(&br#"{"gemini-5h":{"remaining_fraction":0.5}}"#[..])
+        );
     }
 }

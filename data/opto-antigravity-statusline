@@ -1,0 +1,31 @@
+#!/bin/sh
+umask 077
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/opto/antigravity"
+mkdir -p "$dir" || exit 0
+tmp="$dir/.incoming.$$"
+{ tr -d '\n\r' && printf '\n'; } >"$tmp" || { rm -f "$tmp"; exit 0; }
+session=$(sed -n 's/.*"session_id": *"\([A-Za-z0-9_-]*\)".*/\1/p' "$tmp" | head -n 1)
+[ -n "$session" ] || session=$(sed -n 's/.*"conversation_id": *"\([A-Za-z0-9_-]*\)".*/\1/p' "$tmp" | head -n 1)
+if [ -n "$session" ]; then
+  target="$dir/$session.jsonl"
+  old="$dir/$session.old.jsonl"
+  (
+    flock -x 9 2>/dev/null || true
+    if [ -f "$target" ] && [ ! -f "$old" ] && [ "$(wc -c <"$target" 2>/dev/null || echo 0)" -ge 1048576 ]; then
+      mv "$target" "$old"
+    fi
+    cat "$tmp" >>"$target"
+  ) 9>"$dir/.lock"
+  rm -f "$tmp"
+else
+  target="$dir/unknown.jsonl"
+  (
+    flock -x 9 2>/dev/null || true
+    if [ -f "$target" ] && [ "$(wc -c <"$target" 2>/dev/null || echo 0)" -ge 65536 ]; then
+      mv "$tmp" "$target"
+    else
+      cat "$tmp" >>"$target"
+      rm -f "$tmp"
+    fi
+  ) 9>"$dir/.lock"
+fi

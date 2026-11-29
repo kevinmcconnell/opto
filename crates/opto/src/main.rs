@@ -55,18 +55,28 @@ fn main() -> glib::ExitCode {
 fn run(action: Action, tool: Option<Tool>) -> i32 {
     let tools = match (action, tool) {
         (_, Some(tool)) => vec![tool],
-        (Action::Setup, None) if !integrate::claude_installed() => {
-            println!("opto: Claude Code not found; skipping its status line");
-            vec![Tool::Service]
+        (Action::Setup, None) => {
+            let mut tools = vec![Tool::Service];
+            if integrate::claude_installed() {
+                tools.push(Tool::Claude);
+            } else {
+                println!("opto: Claude Code not found; skipping its status line");
+            }
+            if integrate::antigravity_installed() {
+                tools.push(Tool::Antigravity);
+            } else {
+                println!("opto: Antigravity CLI not found; skipping its status line");
+            }
+            tools
         }
-        (Action::Setup, None) => vec![Tool::Service, Tool::Claude],
-        (Action::Remove, None) => vec![Tool::Claude, Tool::Service],
+        (Action::Remove, None) => vec![Tool::Claude, Tool::Antigravity, Tool::Service],
     };
     tools
         .into_iter()
         .map(|tool| match tool {
             Tool::Service => service::service(action),
             Tool::Claude => integrate::claude(action),
+            Tool::Antigravity => integrate::antigravity(action),
         })
         .fold(0, |first, code| if first != 0 { first } else { code })
 }

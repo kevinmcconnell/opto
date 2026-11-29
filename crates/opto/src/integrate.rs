@@ -1,6 +1,6 @@
-//! `opto setup claude` and `opto remove claude`: point Claude Code's
-//! status line at `opto-claude-statusline`, or take it away again, touching
-//! nothing else in its settings file.
+//! `opto setup` / `opto remove` for Claude Code and Antigravity CLI: point their
+//! status line at opto's helper script, or take it away again, touching nothing
+//! else in their settings file.
 
 use std::fs;
 use std::io::Write;
@@ -10,22 +10,53 @@ use serde_json::Value;
 
 use crate::cli::Action;
 
-const COMMAND: &str = "opto-claude-statusline";
 const KEY: &str = "statusLine";
+
+struct Target {
+    name: &'static str,
+    command: &'static str,
+    stack_with_default: bool,
+}
+
+const CLAUDE: Target = Target {
+    name: "Claude Code",
+    command: "opto-claude-statusline",
+    stack_with_default: false,
+};
+
+const ANTIGRAVITY: Target = Target {
+    name: "Antigravity CLI",
+    command: "opto-antigravity-statusline",
+    stack_with_default: true,
+};
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
-    /// The new file contents.
     Write(String),
-    /// Nothing to do: the file already says what was asked.
     Unchanged,
-    /// Another status line is set; its command, as written.
     Conflict(String),
 }
 
 pub fn claude(action: Action) -> i32 {
-    let path = settings_path();
-    let existing = match fs::read_to_string(&path) {
+    apply(&CLAUDE, &claude_settings_path(), action)
+}
+
+pub fn claude_installed() -> bool {
+    claude_settings_path().parent().is_some_and(Path::is_dir)
+}
+
+pub fn antigravity(action: Action) -> i32 {
+    apply(&ANTIGRAVITY, &antigravity_settings_path(), action)
+}
+
+pub fn antigravity_installed() -> bool {
+    antigravity_settings_path()
+        .parent()
+        .is_some_and(Path::is_dir)
+}
+
+fn apply(target: &Target, path: &Path, action: Action) -> i32 {
+    let existing = match fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
@@ -34,8 +65,10 @@ pub fn claude(action: Action) -> i32 {
         }
     };
     let planned = match action {
-        Action::Setup => plan_configure(existing.as_deref(), &helper_command()),
-        Action::Remove => plan_remove(existing.as_deref()),
+        Action::Setup => {
+            plan_configure(target, existing.as_deref(), &helper_command(target.command))
+        }
+        Action::Remove => plan_remove(target, existing.as_deref()),
     };
     let outcome = match planned {
         Ok(outcome) => outcome,
@@ -45,9 +78,11 @@ pub fn claude(action: Action) -> i32 {
         }
     };
     let path_name = path.display();
+    let name = target.name;
+    let helper = target.command;
     match (action, outcome) {
         (Action::Setup, Outcome::Unchanged) => {
-            println!("opto: Claude Code status line already set in {path_name}");
+            println!("opto: {name} status line already set in {path_name}");
             0
         }
         (Action::Remove, Outcome::Unchanged) => {
@@ -57,22 +92,22 @@ pub fn claude(action: Action) -> i32 {
         (Action::Setup, Outcome::Conflict(command)) => {
             eprintln!(
                 "opto: warning: {path_name} already has a status line ({command:?}); leaving it alone.\n\
-                 To keep it, have it pipe its input through {COMMAND} as well."
+                 To keep it, have it pipe its input through {helper} as well."
             );
             1
         }
         (Action::Remove, Outcome::Conflict(command)) => {
             eprintln!(
-                "opto: warning: the status line in {path_name} ({command:?}) runs {COMMAND} \
-                 alongside other things; leaving it alone. Remove {COMMAND} from it by hand."
+                "opto: warning: the status line in {path_name} ({command:?}) runs {helper} \
+                 alongside other things; leaving it alone. Remove {helper} from it by hand."
             );
             1
         }
-        (action, Outcome::Write(text)) => match write(&path, &text) {
+        (action, Outcome::Write(text)) => match write(path, &text) {
             Ok(()) => {
                 let done = match action {
-                    Action::Setup => "set Claude Code status line in",
-                    Action::Remove => "removed Claude Code status line from",
+                    Action::Setup => format!("set {name} status line in"),
+                    Action::Remove => format!("removed {name} status line from"),
                 };
                 println!("opto: {done} {path_name}");
                 0
@@ -85,14 +120,7 @@ pub fn claude(action: Action) -> i32 {
     }
 }
 
-/// Whether Claude Code has a settings directory here, so that a plain
-/// `opto setup` does not create one for someone who does not use it.
-pub fn claude_installed() -> bool {
-    settings_path().parent().is_some_and(Path::is_dir)
-}
-
-/// Claude Code reads `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`.
-fn settings_path() -> PathBuf {
+fn claude_settings_path() -> PathBuf {
     let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -100,6 +128,11 @@ fn settings_path() -> PathBuf {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
         });
     dir.join("settings.json")
+}
+
+fn antigravity_settings_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join(".gemini/antigravity-cli/settings.json")
 }
 
 fn parse(text: &str) -> Result<serde_json::Map<String, Value>, String> {
@@ -117,15 +150,11 @@ fn command_of(status_line: &Value) -> String {
     }
 }
 
-/// Whether `command` runs ours and nothing else: its name, or a path to it,
-/// quoted or not.
-fn is_ours(command: &str) -> bool {
+fn is_ours(command: &str, helper: &str) -> bool {
     unquote(command.trim())
-        .is_some_and(|path| path == COMMAND || path.ends_with(&format!("/{COMMAND}")))
+        .is_some_and(|path| path == helper || path.ends_with(&format!("/{helper}")))
 }
 
-/// The word the shell would read from `command`, if it is a single word made
-/// of plain characters, single-quoted runs and backslash escapes.
 fn unquote(command: &str) -> Option<String> {
     let mut word = String::new();
     let mut chars = command.chars();
@@ -145,7 +174,6 @@ fn unquote(command: &str) -> Option<String> {
     (!word.is_empty()).then_some(word)
 }
 
-/// Whether the shell takes `c` as it is, without quoting.
 fn is_plain(c: char) -> bool {
     c.is_ascii_alphanumeric() || "/._-~".contains(c)
 }
@@ -158,64 +186,64 @@ fn shell_quote(word: &str) -> String {
     }
 }
 
-/// How the status line should name the helper: by name when the helper beside
-/// this binary is what `PATH` finds, else by its full path.
-fn helper_command() -> String {
+fn helper_command(helper_name: &str) -> String {
     let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|e| Some(e.parent()?.to_path_buf()))
     else {
-        return COMMAND.into();
+        return helper_name.into();
     };
-    let helper = dir.join(COMMAND);
+    let helper = dir.join(helper_name);
     let found = std::env::var_os("PATH").and_then(|p| {
         std::env::split_paths(&p)
-            .map(|d| d.join(COMMAND))
+            .map(|d| d.join(helper_name))
             .find(|h| h.is_file())
     });
     let on_path = found.is_some_and(|h| h == helper);
     match helper.to_str() {
         Some(path) if helper.exists() && !on_path => shell_quote(path),
-        _ => COMMAND.into(),
+        _ => helper_name.into(),
     }
 }
 
-fn plan_configure(existing: Option<&str>, command: &str) -> Result<Outcome, String> {
+fn plan_configure(
+    target: &Target,
+    existing: Option<&str>,
+    command: &str,
+) -> Result<Outcome, String> {
     let Some(text) = existing.filter(|t| !t.trim().is_empty()) else {
-        return Ok(Outcome::Write(fresh(command)));
+        return Ok(Outcome::Write(fresh(target, command)));
     };
     let map = parse(text)?;
     if let Some(status_line) = map.get(KEY) {
         let current = command_of(status_line);
-        return Ok(if current.contains(COMMAND) {
+        return Ok(if current.contains(target.command) {
             Outcome::Unchanged
         } else {
             Outcome::Conflict(current)
         });
     }
     if map.is_empty() {
-        return Ok(Outcome::Write(fresh(command)));
+        return Ok(Outcome::Write(fresh(target, command)));
     }
 
-    // Splice the key in before the closing brace, so the rest of the file
-    // stays byte for byte as it was.
     let close = text.rfind('}').ok_or("no closing brace")?;
     let body = text[..close].trim_end();
     let after = &text[close..];
     let json = serde_json::to_string(command).expect("strings serialize");
     let new = if body.contains('\n') {
         let indent = indent_of(body);
-        format!("{body},\n{}{after}", entry(indent, &json))
+        format!("{body},\n{}{after}", entry(target, indent, &json))
     } else {
-        format!(r#"{body},"{KEY}":{{"type":"command","command":{json}}}{after}"#)
+        format!("{body},{}{after}", inline_entry(target, &json))
     };
 
     let mut expected = map;
-    expected.insert(KEY.into(), status_line(command));
+    expected.insert(KEY.into(), status_line(target, command));
     check(new, &expected, "add")
 }
 
-fn plan_remove(existing: Option<&str>) -> Result<Outcome, String> {
+fn plan_remove(target: &Target, existing: Option<&str>) -> Result<Outcome, String> {
     let Some(text) = existing.filter(|t| !t.trim().is_empty()) else {
         return Ok(Outcome::Unchanged);
     };
@@ -224,15 +252,14 @@ fn plan_remove(existing: Option<&str>) -> Result<Outcome, String> {
         return Ok(Outcome::Unchanged);
     };
     let command = command_of(status_line);
-    if !is_ours(&command) {
-        return Ok(if command.contains(COMMAND) {
+    if !is_ours(&command, target.command) {
+        return Ok(if command.contains(target.command) {
             Outcome::Conflict(command)
         } else {
             Outcome::Unchanged
         });
     }
 
-    // Cut out the key, its value and one comma beside it.
     let (start, end) = key_span(text, KEY).ok_or("could not find the status line")?;
     let before = text[..start].trim_end();
     let rest = text[end..].trim_start();
@@ -318,23 +345,44 @@ fn string_end(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn status_line(command: &str) -> Value {
-    serde_json::json!({ "type": "command", "command": command })
+fn status_line(target: &Target, command: &str) -> Value {
+    if target.stack_with_default {
+        serde_json::json!({ "type": "command", "command": command, "stack_with_default": true })
+    } else {
+        serde_json::json!({ "type": "command", "command": command })
+    }
 }
 
-fn fresh(command: &str) -> String {
+fn fresh(target: &Target, command: &str) -> String {
     let json = serde_json::to_string(command).expect("strings serialize");
-    format!("{{\n{}}}\n", entry("  ", &json))
+    format!("{{\n{}}}\n", entry(target, "  ", &json))
 }
 
-/// The key and its value, with `command` already JSON-encoded.
-fn entry(indent: &str, command: &str) -> String {
-    format!(
-        "{indent}\"{KEY}\": {{\n\
-         {indent}{indent}\"type\": \"command\",\n\
-         {indent}{indent}\"command\": {command}\n\
-         {indent}}}\n"
-    )
+fn entry(target: &Target, indent: &str, command: &str) -> String {
+    if target.stack_with_default {
+        format!(
+            "{indent}\"{KEY}\": {{\n\
+             {indent}{indent}\"type\": \"command\",\n\
+             {indent}{indent}\"command\": {command},\n\
+             {indent}{indent}\"stack_with_default\": true\n\
+             {indent}}}\n"
+        )
+    } else {
+        format!(
+            "{indent}\"{KEY}\": {{\n\
+             {indent}{indent}\"type\": \"command\",\n\
+             {indent}{indent}\"command\": {command}\n\
+             {indent}}}\n"
+        )
+    }
+}
+
+fn inline_entry(target: &Target, command: &str) -> String {
+    if target.stack_with_default {
+        format!(r#""{KEY}":{{"type":"command","command":{command},"stack_with_default":true}}"#)
+    } else {
+        format!(r#""{KEY}":{{"type":"command","command":{command}}}"#)
+    }
 }
 
 /// The indentation of the first key, so the new one lines up with it.
@@ -393,18 +441,18 @@ mod tests {
         r#"{"statusLine": {"type": "command", "command": "opto-claude-statusline"}}"#;
 
     fn configured(existing: Option<&str>) -> String {
-        configured_with(existing, COMMAND)
+        configured_with(&CLAUDE, existing, CLAUDE.command)
     }
 
-    fn configured_with(existing: Option<&str>, command: &str) -> String {
-        match plan_configure(existing, command) {
+    fn configured_with(target: &Target, existing: Option<&str>, command: &str) -> String {
+        match plan_configure(target, existing, command) {
             Ok(Outcome::Write(text)) => text,
             other => panic!("expected a write, got {other:?}"),
         }
     }
 
-    fn removed(existing: &str) -> String {
-        match plan_remove(Some(existing)) {
+    fn removed(target: &Target, existing: &str) -> String {
+        match plan_remove(target, Some(existing)) {
             Ok(Outcome::Write(text)) => text,
             other => panic!("expected a write, got {other:?}"),
         }
@@ -446,16 +494,22 @@ mod tests {
 
     #[test]
     fn does_nothing_when_already_configured() {
-        assert_eq!(plan_configure(Some(OURS), COMMAND), Ok(Outcome::Unchanged));
+        assert_eq!(
+            plan_configure(&CLAUDE, Some(OURS), CLAUDE.command),
+            Ok(Outcome::Unchanged)
+        );
         let piped = r#"{"statusLine": {"type": "command", "command": "~/.local/bin/opto-claude-statusline"}}"#;
-        assert_eq!(plan_configure(Some(piped), COMMAND), Ok(Outcome::Unchanged));
+        assert_eq!(
+            plan_configure(&CLAUDE, Some(piped), CLAUDE.command),
+            Ok(Outcome::Unchanged)
+        );
     }
 
     #[test]
     fn refuses_to_replace_another_status_line() {
         let existing = r#"{"statusLine": {"type": "command", "command": "starship-claude"}}"#;
         assert_eq!(
-            plan_configure(Some(existing), COMMAND),
+            plan_configure(&CLAUDE, Some(existing), CLAUDE.command),
             Ok(Outcome::Conflict("starship-claude".into()))
         );
     }
@@ -463,8 +517,8 @@ mod tests {
     #[test]
     fn refuses_invalid_files() {
         for text in ["{\"model\": ", "[]"] {
-            assert!(plan_configure(Some(text), COMMAND).is_err());
-            assert!(plan_remove(Some(text)).is_err());
+            assert!(plan_configure(&CLAUDE, Some(text), CLAUDE.command).is_err());
+            assert!(plan_remove(&CLAUDE, Some(text)).is_err());
         }
     }
 
@@ -475,28 +529,31 @@ mod tests {
             "{\n\t\"model\": \"opus\"\n}",
             r#"{"model":"opus"}"#,
         ] {
-            assert_eq!(removed(&configured(Some(existing))), existing);
+            assert_eq!(removed(&CLAUDE, &configured(Some(existing))), existing);
         }
-        assert_eq!(removed(&configured(None)), "{}\n");
+        assert_eq!(removed(&CLAUDE, &configured(None)), "{}\n");
     }
 
     #[test]
     fn removes_key_from_anywhere() {
         let first = "{\n  \"statusLine\": {\"type\": \"command\", \"command\": \"opto-claude-statusline\"},\n  \"model\": \"opus\"\n}\n";
-        assert_eq!(removed(first), "{\n  \"model\": \"opus\"\n}\n");
+        assert_eq!(removed(&CLAUDE, first), "{\n  \"model\": \"opus\"\n}\n");
         let middle = r#"{"a": "}", "statusLine": {"command": "opto-claude-statusline"}, "b": [1, {"c": 2}]}"#;
-        assert_eq!(removed(middle), r#"{"a": "}", "b": [1, {"c": 2}]}"#);
+        assert_eq!(
+            removed(&CLAUDE, middle),
+            r#"{"a": "}", "b": [1, {"c": 2}]}"#
+        );
         let nested =
             r#"{"x": {"statusLine": 1}, "statusLine": {"command": "opto-claude-statusline"}}"#;
-        assert_eq!(removed(nested), r#"{"x": {"statusLine": 1}}"#);
+        assert_eq!(removed(&CLAUDE, nested), r#"{"x": {"statusLine": 1}}"#);
     }
 
     #[test]
     fn remove_does_nothing_without_our_status_line() {
-        assert_eq!(plan_remove(None), Ok(Outcome::Unchanged));
-        assert_eq!(plan_remove(Some("{}")), Ok(Outcome::Unchanged));
+        assert_eq!(plan_remove(&CLAUDE, None), Ok(Outcome::Unchanged));
+        assert_eq!(plan_remove(&CLAUDE, Some("{}")), Ok(Outcome::Unchanged));
         let other = r#"{"statusLine": {"type": "command", "command": "starship-claude"}}"#;
-        assert_eq!(plan_remove(Some(other)), Ok(Outcome::Unchanged));
+        assert_eq!(plan_remove(&CLAUDE, Some(other)), Ok(Outcome::Unchanged));
     }
 
     #[test]
@@ -508,21 +565,24 @@ mod tests {
         ] {
             let settings = serde_json::json!({ "statusLine": { "command": command } }).to_string();
             assert_eq!(
-                plan_remove(Some(&settings)),
+                plan_remove(&CLAUDE, Some(&settings)),
                 Ok(Outcome::Conflict(command.into()))
             );
         }
         let path = r#"{"statusLine": {"command": "~/.local/bin/opto-claude-statusline"}}"#;
-        assert_eq!(removed(path), "{}");
+        assert_eq!(removed(&CLAUDE, path), "{}");
     }
 
     #[test]
     fn writes_a_full_path_when_given_one() {
         let path = "/opt/opto/bin/opto-claude-statusline";
-        let text = configured_with(None, path);
+        let text = configured_with(&CLAUDE, None, path);
         assert!(text.contains(r#""command": "/opt/opto/bin/opto-claude-statusline""#));
-        assert_eq!(plan_configure(Some(&text), COMMAND), Ok(Outcome::Unchanged));
-        assert_eq!(removed(&text), "{}\n");
+        assert_eq!(
+            plan_configure(&CLAUDE, Some(&text), CLAUDE.command),
+            Ok(Outcome::Unchanged)
+        );
+        assert_eq!(removed(&CLAUDE, &text), "{}\n");
     }
 
     #[test]
@@ -531,17 +591,54 @@ mod tests {
         let command = shell_quote(path);
         assert_eq!(command, "'/home/me/My Tools/opto-claude-statusline'");
         for existing in [None, Some(r#"{"model":"opus"}"#)] {
-            let text = configured_with(existing, &command);
+            let text = configured_with(&CLAUDE, existing, &command);
             let settings: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(settings[KEY]["command"], command.as_str());
-            assert!(is_ours(&command));
-            assert_eq!(removed(&text), existing.unwrap_or("{}\n"));
+            assert!(is_ours(&command, CLAUDE.command));
+            assert_eq!(removed(&CLAUDE, &text), existing.unwrap_or("{}\n"));
         }
         let odd = shell_quote("/o'brien/opto-claude-statusline");
         assert_eq!(odd, r"'/o'\''brien/opto-claude-statusline'");
-        assert!(is_ours(&odd));
-        assert!(!is_ours("'/x/opto-claude-statusline' extra"));
-        assert!(!is_ours("/x/opto-claude-statusline';'"));
+        assert!(is_ours(&odd, CLAUDE.command));
+        assert!(!is_ours(
+            "'/x/opto-claude-statusline' extra",
+            CLAUDE.command
+        ));
+        assert!(!is_ours("/x/opto-claude-statusline';'", CLAUDE.command));
+    }
+
+    #[test]
+    fn antigravity_sets_stack_with_default_and_round_trips() {
+        let existing = "{\n  \"trustedWorkspaces\": [\n    \"/home/user/project\"\n  ]\n}\n";
+        let text = configured_with(&ANTIGRAVITY, Some(existing), ANTIGRAVITY.command);
+        assert_eq!(
+            text,
+            "{\n  \"trustedWorkspaces\": [\n    \"/home/user/project\"\n  ],\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"opto-antigravity-statusline\",\n    \"stack_with_default\": true\n  }\n}\n"
+        );
+        assert_eq!(
+            plan_configure(&ANTIGRAVITY, Some(&text), ANTIGRAVITY.command),
+            Ok(Outcome::Unchanged)
+        );
+        assert_eq!(removed(&ANTIGRAVITY, &text), existing);
+
+        let normalized = "{\n  \"statusLine\": {\n    \"command\": \"opto-antigravity-statusline\",\n    \"stack_with_default\": true\n  },\n  \"trustedWorkspaces\": []\n}\n";
+        assert_eq!(
+            plan_configure(&ANTIGRAVITY, Some(normalized), ANTIGRAVITY.command),
+            Ok(Outcome::Unchanged)
+        );
+        assert_eq!(
+            removed(&ANTIGRAVITY, normalized),
+            "{\n  \"trustedWorkspaces\": []\n}\n"
+        );
+
+        assert_eq!(
+            configured_with(
+                &ANTIGRAVITY,
+                Some(r#"{"model":"gemini"}"#),
+                ANTIGRAVITY.command
+            ),
+            r#"{"model":"gemini","statusLine":{"type":"command","command":"opto-antigravity-statusline","stack_with_default":true}}"#
+        );
     }
 
     #[test]

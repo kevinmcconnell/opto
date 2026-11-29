@@ -571,6 +571,7 @@ mod tests {
         let agents = Agents::new(&crate::agents::AgentDirs {
             claude: Some(fixtures.join("agents/claude")),
             codex: Some(fixtures.join("agents/codex")),
+            antigravity: Some(fixtures.join("agents/antigravity")),
         });
         let mut s = Sampler::new(&fixtures.join("amd"), 100, agents);
         s.take(1000, 0).unwrap();
@@ -609,6 +610,11 @@ mod tests {
         };
         assert!(first.sensors.contains(&(agent("codex", "7d"), 72.0)));
         assert!(first.sensors.contains(&(agent("claude", "5h"), 76.5)));
+        assert!(
+            first
+                .sensors
+                .contains(&(agent("antigravity", "gemini 5h"), 82.5))
+        );
         assert!(
             first.sensors.iter().all(|x| x.0 != agent("codex", "input")),
             "no token rate without an interval"
