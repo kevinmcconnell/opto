@@ -47,10 +47,20 @@ impl Tail {
     /// Calls `line` for each complete line appended up to `len`, reading through `buf`.
     /// A line longer than the read limit is skipped. An unaligned read starts one byte
     /// early, so a cut that landed on a line boundary keeps that line.
-    pub fn read(&mut self, path: &Path, len: u64, buf: &mut Vec<u8>, mut line: impl FnMut(&[u8])) {
+    pub fn read(&mut self, path: &Path, len: u64, buf: &mut Vec<u8>, line: impl FnMut(&[u8])) {
         let Ok(mut file) = File::open(path) else {
             return;
         };
+        self.read_file(&mut file, len, buf, line);
+    }
+
+    pub fn read_file(
+        &mut self,
+        file: &mut File,
+        len: u64,
+        buf: &mut Vec<u8>,
+        mut line: impl FnMut(&[u8]),
+    ) {
         let start = if self.aligned {
             self.offset
         } else {

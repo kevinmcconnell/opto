@@ -1,9 +1,10 @@
 //! Usage reported by AI coding agents: rate-limit windows and tokens per response.
 //!
 //! Codex writes a quota snapshot and a token record to its session log on every API
-//! response. Claude Code pipes the same data to a status line command, which opto ships
-//! as a script that drops the JSON into a state directory. Both are tailed here.
+//! response. Claude Code and Antigravity CLI pipe the same data to a status line command,
+//! which opto ships as scripts that drop the JSON into a state directory. All are tailed here.
 
+mod antigravity;
 mod claude;
 mod codex;
 mod json;
@@ -20,15 +21,17 @@ use crate::discover::{Reading, SensorSource};
 pub enum Agent {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Agent {
-    const ALL: [Agent; 2] = [Agent::Claude, Agent::Codex];
+    const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Antigravity => "antigravity",
         }
     }
 }
@@ -83,6 +86,7 @@ impl Usage {
 pub struct AgentDirs {
     pub claude: Option<PathBuf>,
     pub codex: Option<PathBuf>,
+    pub antigravity: Option<PathBuf>,
 }
 
 impl AgentDirs {
@@ -97,6 +101,7 @@ impl AgentDirs {
         AgentDirs {
             claude: Some(state_home.join("opto/claude")),
             codex: Some(env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))),
+            antigravity: Some(state_home.join("opto/antigravity")),
         }
     }
 }
@@ -104,7 +109,8 @@ impl AgentDirs {
 pub struct Agents {
     claude: Option<claude::Tracker>,
     codex: Option<codex::Tracker>,
-    usage: [Usage; 2],
+    antigravity: Option<antigravity::Tracker>,
+    usage: [Usage; 3],
 }
 
 impl Agents {
@@ -112,6 +118,7 @@ impl Agents {
         let mut agents = Agents {
             claude: dirs.claude.as_deref().map(claude::Tracker::new),
             codex: dirs.codex.as_deref().map(codex::Tracker::new),
+            antigravity: dirs.antigravity.as_deref().map(antigravity::Tracker::new),
             usage: Default::default(),
         };
         agents.poll();
@@ -123,6 +130,7 @@ impl Agents {
         match agent {
             Agent::Claude => self.claude.as_ref().is_some_and(|t| t.active()),
             Agent::Codex => self.codex.as_ref().is_some_and(|t| t.active()),
+            Agent::Antigravity => self.antigravity.as_ref().is_some_and(|t| t.active()),
         }
     }
 
@@ -134,6 +142,7 @@ impl Agents {
         match agent {
             Agent::Claude => self.claude.as_ref().map(|t| t.describe()),
             Agent::Codex => self.codex.as_ref().map(|t| t.describe()),
+            Agent::Antigravity => self.antigravity.as_ref().map(|t| t.describe()),
         }
     }
 
@@ -181,6 +190,9 @@ impl Agents {
         }
         if let Some(t) = &mut self.codex {
             t.poll(&mut self.usage[Agent::Codex as usize]);
+        }
+        if let Some(t) = &mut self.antigravity {
+            t.poll(&mut self.usage[Agent::Antigravity as usize]);
         }
     }
 
@@ -280,12 +292,20 @@ mod tests {
         let agents = Agents::new(&AgentDirs {
             claude: Some(fixture("claude")),
             codex: Some(fixture("codex")),
+            antigravity: Some(fixture("antigravity")),
         });
         let q = |agent, w| agents.quota(agent, w, 0).unwrap();
         assert_eq!(q(Agent::Codex, 0), 90.0);
         assert_eq!(q(Agent::Codex, 1), 72.0);
         assert_eq!(q(Agent::Claude, 0), 76.5);
         assert_eq!(q(Agent::Claude, 1), 58.8);
+        assert_eq!(q(Agent::Antigravity, 0), 100.0);
+        assert_eq!(q(Agent::Antigravity, 2), 82.5);
+        assert!((q(Agent::Antigravity, 3) - 91.5).abs() < 1e-9);
+        assert_eq!(
+            agents.quota(Agent::Antigravity, 2, 1_795_975_200),
+            Some(100.0),
+        );
         assert_eq!(
             agents.quota(Agent::Codex, 0, 1_790_887_470),
             Some(100.0),
@@ -309,6 +329,12 @@ mod tests {
                 s(SensorKind::Quota, "codex", "7d"),
                 s(SensorKind::Tokens, "codex", "input"),
                 s(SensorKind::Tokens, "codex", "output"),
+                s(SensorKind::Quota, "antigravity", "3p 5h"),
+                s(SensorKind::Quota, "antigravity", "3p 7d"),
+                s(SensorKind::Quota, "antigravity", "gemini 5h"),
+                s(SensorKind::Quota, "antigravity", "gemini 7d"),
+                s(SensorKind::Tokens, "antigravity", "input"),
+                s(SensorKind::Tokens, "antigravity", "output"),
             ]
         );
     }
@@ -319,6 +345,7 @@ mod tests {
         let mut agents = Agents::new(&AgentDirs {
             claude: None,
             codex: Some(scratch.0.clone()),
+            antigravity: None,
         });
         assert_eq!(agents.source_count(), 4);
         assert_eq!(agents.sources().len(), 4);
@@ -339,6 +366,7 @@ mod tests {
         let agents = Agents::new(&AgentDirs {
             claude: Some("/nonexistent/claude".into()),
             codex: None,
+            antigravity: Some("/nonexistent/antigravity".into()),
         });
         assert!(agents.sources().is_empty());
         assert!(Agents::new(&AgentDirs::default()).sources().is_empty());
