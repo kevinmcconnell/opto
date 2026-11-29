@@ -29,7 +29,7 @@ struct FileState {
     path: PathBuf,
     tail: Tail,
     mtime: SystemTime,
-    seen: bool,
+    misses: u8,
 }
 
 impl Tracker {
@@ -53,7 +53,7 @@ impl Tracker {
 
     pub fn poll(&mut self, usage: &mut Usage) {
         for f in self.files.values_mut() {
-            f.seen = false;
+            f.misses = f.misses.saturating_add(1);
         }
         let Ok(rd) = fs::read_dir(&self.dir) else {
             self.primed = true;
@@ -80,10 +80,10 @@ impl Tracker {
                     Tail::from_end(len)
                 },
                 mtime,
-                seen: false,
+                misses: 0,
             });
             state.path = path.clone();
-            state.seen = true;
+            state.misses = 0;
             state.mtime = mtime;
             let is_old = is_rotated(&path);
             if state.tail.pending(len) {
@@ -93,7 +93,7 @@ impl Tracker {
                 rotated.push((key, path, len));
             }
         }
-        self.files.retain(|_, f| f.seen);
+        self.files.retain(|_, f| f.misses < 2);
         changed.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         for (_, _, _, key, len, mut file) in changed {
             self.read(key, &mut file, len, usage);
@@ -212,11 +212,36 @@ impl Tracker {
 
     fn prune(&mut self, newest: Option<SystemTime>) {
         let Some(newest) = newest else { return };
-        self.files.retain(|_, f| {
+        let has_stale = self.files.values().any(|f| {
+            f.misses == 0
+                && newest
+                    .duration_since(f.mtime)
+                    .is_ok_and(|d| d > KEEP_BEHIND_NEWEST)
+        });
+        if !has_stale {
+            return;
+        }
+        let _lock = lock_dir(&self.dir);
+        self.files.retain(|&key, f| {
+            if f.misses != 0 {
+                return true;
+            }
             let stale = newest
                 .duration_since(f.mtime)
                 .is_ok_and(|d| d > KEEP_BEHIND_NEWEST);
             if !stale {
+                return true;
+            }
+            let Ok(md) = fs::metadata(&f.path) else {
+                return false;
+            };
+            let still_stale = (md.dev(), md.ino()) == key
+                && md
+                    .modified()
+                    .ok()
+                    .and_then(|m| newest.duration_since(m).ok())
+                    .is_some_and(|d| d > KEEP_BEHIND_NEWEST);
+            if !still_stale {
                 return true;
             }
             match fs::remove_file(&f.path) {
@@ -226,6 +251,17 @@ impl Tracker {
             }
         });
     }
+}
+
+fn lock_dir(dir: &Path) -> Option<File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".lock"))
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 fn open_file(path: &Path) -> Option<(File, FileKey, SystemTime, u64)> {
