@@ -298,7 +298,7 @@ impl Agents {
     /// Token rates for every sample time after `after` up to `through`, `interval`
     /// seconds apart, from the responses made while the collector was stopped. Each
     /// response counts toward the first sample at or after it was made, as it would have
-    /// live, and toward the last one if it was made later still.
+    /// live; one made later still counts toward the next sample taken.
     pub fn missed_samples(&mut self, after: i64, through: i64, interval: i64) -> Vec<MissedSample> {
         let first = (after.div_euclid(interval) + 1) * interval;
         let ticks = ((through - first).div_euclid(interval) + 1).max(0) as usize;
@@ -312,8 +312,9 @@ impl Agents {
             let mut tokens = vec![(0, 0); ticks];
             for r in std::mem::take(&mut usage.missed) {
                 let tick = (r.at - first + interval - 1).div_euclid(interval).max(0) as usize;
-                if let Some(t) = tokens.get_mut(tick.min(ticks.saturating_sub(1))) {
-                    *t = (t.0 + r.input, t.1 + r.output);
+                match tokens.get_mut(tick) {
+                    Some(t) => *t = (t.0 + r.input, t.1 + r.output),
+                    None => usage.add_tokens(r.input, r.output),
                 }
             }
             for (i, (input, output)) in tokens.into_iter().enumerate() {
@@ -493,8 +494,13 @@ mod tests {
             .collect();
         assert_eq!(
             inputs,
-            vec![(105, 360.0), (110, 480.0), (115, 960.0)],
-            "each response counts toward the sample after it, a late one toward the last"
+            vec![(105, 360.0), (110, 480.0), (115, 0.0)],
+            "each response counts toward the sample after it"
+        );
+        assert_eq!(
+            agents.usage(Agent::Codex).input_tokens,
+            80,
+            "a later one counts toward the next sample taken"
         );
         assert!(agents.usage(Agent::Codex).missed.is_empty());
     }

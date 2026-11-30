@@ -344,7 +344,6 @@ impl Sampler {
         self.net.reset();
         self.disk.reset();
         self.procs.reset();
-        self.agents.end_sample();
     }
 
     pub fn take(&mut self, ts: i64, dt_ms: i64) -> io::Result<()> {
