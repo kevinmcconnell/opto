@@ -142,11 +142,12 @@ pub const VERSION: i64 = MIGRATIONS.len() as i64;
 pub fn create_live(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA live.user_version", [], |r| r.get(0))?;
     if version != VERSION {
-        for (table, _) in LIVE_TABLES {
-            conn.execute_batch(&format!(
-                "DROP TABLE IF EXISTS live.{table};
-                 DROP TABLE IF EXISTS live.staged_{table};"
-            ))?;
+        for table in ["proc_minutes", "staged_proc_minutes"] {
+            if live_table_exists(conn, table)? && !live_has_column(conn, table, "rss_max")? {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE live.{table} ADD COLUMN rss_max INTEGER NOT NULL DEFAULT 0"
+                ))?;
+            }
         }
     }
     conn.execute_batch(LIVE_TABLE_DDL)?;
@@ -160,6 +161,25 @@ pub fn create_live(conn: &Connection) -> rusqlite::Result<()> {
         conn.pragma_update(Some("live"), "user_version", VERSION)?;
     }
     Ok(())
+}
+
+fn live_table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM live.sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )
+}
+
+fn live_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA live.table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -237,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn create_live_recreates_outdated_tables() {
+    fn create_live_migrates_outdated_tables_in_place() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "ATTACH DATABASE ':memory:' AS live;
@@ -248,16 +268,39 @@ mod tests {
                PRIMARY KEY (ts, name_id)
              ) STRICT, WITHOUT ROWID;
              CREATE TABLE live.staged_proc_minutes AS
-               SELECT *, CAST(0 AS INTEGER) AS batch FROM live.proc_minutes WHERE 0;",
+               SELECT *, CAST(0 AS INTEGER) AS batch FROM live.proc_minutes WHERE 0;
+             INSERT INTO live.proc_minutes VALUES (60, 1, 100);
+             INSERT INTO live.staged_proc_minutes VALUES (120, 1, 200, 1);",
         )
         .unwrap();
 
         create_live(&conn).unwrap();
 
-        conn.execute("INSERT INTO live.proc_minutes VALUES (60, 1, 10, 4096)", [])
+        let live_row: (i64, i64) = conn
+            .query_row(
+                "SELECT cpu_ticks, rss_max FROM live.proc_minutes WHERE ts = 60",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
+        assert_eq!(live_row, (100, 0));
+
+        let staged_row: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT cpu_ticks, rss_max, batch FROM live.staged_proc_minutes WHERE ts = 120",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(staged_row, (200, 0, 1));
+
         conn.execute(
-            "INSERT INTO live.staged_proc_minutes VALUES (60, 1, 10, 4096, 1)",
+            "INSERT INTO live.proc_minutes (ts, name_id, cpu_ticks, rss_max) VALUES (180, 1, 10, 4096)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO live.staged_proc_minutes (ts, name_id, cpu_ticks, rss_max, batch) VALUES (180, 1, 10, 4096, 2)",
             [],
         )
         .unwrap();
@@ -265,11 +308,5 @@ mod tests {
             .query_row("PRAGMA live.user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(live_version, VERSION);
-
-        create_live(&conn).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM live.proc_minutes", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
     }
 }

@@ -153,9 +153,9 @@ impl ProcPanel {
             self.list.append(&row(
                 &p.name,
                 &axis::human_bytes(bytes),
-                Some("Peak resident memory over the range"),
+                Some("Peak summed RSS across overlapping minutes"),
                 pct.as_deref(),
-                Some("Peak share of total memory"),
+                Some("Summed RSS relative to total memory"),
                 bytes / top,
             ));
         }
