@@ -425,7 +425,9 @@ impl Sampler {
                 s.sensors.push((i, v));
             }
         }
-        self.agents.end_sample();
+        if dt_ms > 0 {
+            self.agents.end_sample();
+        }
 
         self.sample_procs()
     }

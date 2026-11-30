@@ -62,6 +62,37 @@ impl Tail {
         self.read_file(&mut file, len, buf, line);
     }
 
+    /// Like `read`, but reads to `len` with as many reads as it takes, rather than one.
+    pub fn read_through(
+        &mut self,
+        path: &Path,
+        len: u64,
+        buf: &mut Vec<u8>,
+        line: impl FnMut(&[u8]),
+    ) {
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        self.read_file_through(&mut file, len, buf, line);
+    }
+
+    /// Like `read_file`, but reads to `len` with as many reads as it takes, rather than one.
+    pub fn read_file_through(
+        &mut self,
+        file: &mut File,
+        len: u64,
+        buf: &mut Vec<u8>,
+        mut line: impl FnMut(&[u8]),
+    ) {
+        while self.pending(len) {
+            let before = *self;
+            self.read_file(file, len, buf, &mut line);
+            if *self == before {
+                return;
+            }
+        }
+    }
+
     pub fn read_file(
         &mut self,
         file: &mut File,

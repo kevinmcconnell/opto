@@ -95,14 +95,17 @@ impl Writer {
     /// rollup or minute row, so a bucket split by a restart adds up
     /// correctly. Rows whose sensor or process name is gone from main are
     /// dropped rather than failing the merge on a foreign key.
-    /// When the newest sample was taken, whether it is in the main database or still in
-    /// the live file.
+    /// The time of the newest sample, of the system or of a sensor alone, whether it is
+    /// in the main database or still in the live file.
     pub fn last_sample(&self) -> rusqlite::Result<Option<i64>> {
         self.conn.query_row(
             "SELECT max(ts) FROM (
                SELECT max(ts) AS ts FROM main.sys_samples
                UNION ALL SELECT max(ts) FROM live.sys_samples
                UNION ALL SELECT max(ts) FROM live.staged_sys_samples
+               UNION ALL SELECT max(ts) FROM main.sensor_samples
+               UNION ALL SELECT max(ts) FROM live.sensor_samples
+               UNION ALL SELECT max(ts) FROM live.staged_sensor_samples
              )",
             [],
             |r| r.get(0),
@@ -576,6 +579,11 @@ mod tests {
 
         w.write_missed(&[(305, 1, 0.0), (310, 1, 120.0), (310, 7, 1.0)])
             .unwrap();
+        assert_eq!(
+            w.last_sample().unwrap(),
+            Some(310),
+            "a restart does not write the same missed samples again"
+        );
         let rollup: (f64, f64, i64) = w
             .conn()
             .query_row(
@@ -586,7 +594,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rollup, (120.0, 120.0, 2));
-        assert_eq!(w.last_sample().unwrap(), Some(300));
     }
 
     #[test]

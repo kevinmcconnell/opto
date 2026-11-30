@@ -67,12 +67,11 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     let mut next_trim = 0;
     let mut flushed = sys::wall_secs();
 
-    // samples left behind by a crash are still in the live file
-    flush_and_trim(&mut writer, i64::MAX, flushed, retention, &mut next_trim);
-
     let stopped_at = writer
         .last_sample()?
         .map(|ts| ts.max(sys::wall_secs() - retention));
+    // samples left behind by a crash are still in the live file
+    flush_and_trim(&mut writer, i64::MAX, flushed, retention, &mut next_trim);
     let mut sampler = Sampler::new(
         &args.root,
         clk_tck,

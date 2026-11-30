@@ -294,9 +294,11 @@ impl Tracker {
                 continue;
             };
             let max_step = &mut state.max_step;
-            state.tail.read_file(&mut file, len, &mut self.buf, |line| {
-                read_transcript_line(line, max_step, counting, usage);
-            });
+            state
+                .tail
+                .read_file_through(&mut file, len, &mut self.buf, |line| {
+                    read_transcript_line(line, max_step, counting, usage);
+                });
         }
     }
 }
@@ -357,7 +359,7 @@ fn read_transcript_line(
     let input = count("input_tokens") + count("cache_read_tokens") + count("cache_creation_tokens");
     let output = count("output_tokens");
     if input > 0 || output > 0 {
-        let at = || json::string(line, "created_at").and_then(time::parse_rfc3339);
+        let at = || json::string(line, "created_at").and_then(time::parse_rfc3339_ceil);
         counting.count(usage, at, input, output);
     }
 }

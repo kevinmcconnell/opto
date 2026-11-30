@@ -83,7 +83,7 @@ impl Tracker {
                 continue;
             };
             let recent = &mut self.recent;
-            state.tail.read(&path, len, &mut self.buf, |line| {
+            state.tail.read_through(&path, len, &mut self.buf, |line| {
                 process_line(line, usage, recent, counting)
             });
         }
@@ -152,7 +152,7 @@ fn process_line(
             let count = |key| json::integer(tokens, key).unwrap_or(0).max(0) as u64;
             counting.count(
                 usage,
-                || json::string(line, "timestamp").and_then(time::parse_rfc3339),
+                || json::string(line, "timestamp").and_then(time::parse_rfc3339_ceil),
                 count("input_tokens"),
                 count("output_tokens"),
             );
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(
             u.missed,
             vec![super::super::Response {
-                at: 1_796_054_410,
+                at: 1_796_054_411,
                 input: 9,
                 output: 2
             }]

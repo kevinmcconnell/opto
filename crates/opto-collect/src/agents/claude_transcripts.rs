@@ -94,7 +94,7 @@ impl Tracker {
                 continue;
             };
             let recent = &mut state.recent;
-            state.tail.read(&path, len, &mut self.buf, |line| {
+            state.tail.read_through(&path, len, &mut self.buf, |line| {
                 process_line(line, usage, recent, counting)
             });
         }
@@ -167,7 +167,7 @@ fn process_line(
     let at = || {
         timestamp
             .and_then(|t| t.strip_prefix(b"\"")?.strip_suffix(b"\""))
-            .and_then(time::parse_rfc3339)
+            .and_then(time::parse_rfc3339_ceil)
     };
     counting.count(usage, at, input, output);
 }
@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(
             u.missed,
             vec![Response {
-                at: 1_796_054_407,
+                at: 1_796_054_408,
                 input: 102,
                 output: 1
             }]

@@ -1,6 +1,16 @@
 //! Unix seconds from the RFC 3339 timestamps the agents write in their logs.
 
 pub fn parse_rfc3339(s: &[u8]) -> Option<i64> {
+    parse(s).map(|(secs, _)| secs)
+}
+
+/// The first whole second at or after the timestamp.
+pub fn parse_rfc3339_ceil(s: &[u8]) -> Option<i64> {
+    parse(s).map(|(secs, fraction)| secs + i64::from(fraction))
+}
+
+/// Whole seconds, and whether a fraction of a second follows them.
+fn parse(s: &[u8]) -> Option<(i64, bool)> {
     if s.len() < 20
         || s[4] != b'-'
         || s[7] != b'-'
@@ -28,11 +38,13 @@ pub fn parse_rfc3339(s: &[u8]) -> Option<i64> {
     let sec = sec.min(59);
 
     let mut rest = &s[19..];
+    let mut fraction = false;
     if let Some((b'.', after_dot)) = rest.split_first() {
         let frac_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
             return None;
         }
+        fraction = after_dot[..frac_len].iter().any(|&b| b != b'0');
         rest = &after_dot[frac_len..];
     }
 
@@ -57,7 +69,10 @@ pub fn parse_rfc3339(s: &[u8]) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
 
-    Some(days * 86_400 + hour * 3600 + min * 60 + sec - offset)
+    Some((
+        days * 86_400 + hour * 3600 + min * 60 + sec - offset,
+        fraction,
+    ))
 }
 
 fn parse_digits(bytes: &[u8]) -> Option<i64> {
@@ -101,6 +116,14 @@ mod tests {
         assert_eq!(parse_rfc3339(b"2024-02-29T00:00:00Z"), Some(1_709_164_800));
         assert_eq!(parse_rfc3339(b"2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_rfc3339(b"not-a-timestamp"), None);
+        assert_eq!(
+            parse_rfc3339_ceil(b"2026-11-29T18:00:00.250Z"),
+            Some(1_795_975_201)
+        );
+        assert_eq!(
+            parse_rfc3339_ceil(b"2026-11-29T18:00:00.000Z"),
+            Some(1_795_975_200)
+        );
         assert_eq!(parse_rfc3339(b"2026-11-29T18:00:00.Z"), None);
     }
 }
