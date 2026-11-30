@@ -20,8 +20,23 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// Attaches the live file, and drops the rows in it of sensors gone from main, so
+    /// a sensor registered later under a reused ID cannot inherit them.
     pub fn new(conn: Connection, live: Option<&Path>) -> rusqlite::Result<Self> {
         db::attach_live(&conn, live)?;
+        for table in [
+            "sensor_samples",
+            "sensor_rollups",
+            "staged_sensor_samples",
+            "staged_sensor_rollups",
+        ] {
+            conn.execute(
+                &format!(
+                    "DELETE FROM live.{table} WHERE sensor_id NOT IN (SELECT id FROM main.sensors)"
+                ),
+                [],
+            )?;
+        }
         match live {
             Some(path) => db::set_meta(&conn, db::LIVE_DB_META, &path.to_string_lossy())?,
             None => db::remove_meta(&conn, db::LIVE_DB_META)?,
@@ -95,21 +110,30 @@ impl Writer {
     /// rollup or minute row, so a bucket split by a restart adds up
     /// correctly. Rows whose sensor or process name is gone from main are
     /// dropped rather than failing the merge on a foreign key.
-    /// The time of the newest sample, of the system or of a sensor alone, whether it is
-    /// in the main database or still in the live file.
-    pub fn last_sample(&self) -> rusqlite::Result<Option<i64>> {
-        self.conn.query_row(
-            "SELECT max(ts) FROM (
-               SELECT max(ts) AS ts FROM main.sys_samples
-               UNION ALL SELECT max(ts) FROM live.sys_samples
-               UNION ALL SELECT max(ts) FROM live.staged_sys_samples
-               UNION ALL SELECT max(ts) FROM main.sensor_samples
-               UNION ALL SELECT max(ts) FROM live.sensor_samples
-               UNION ALL SELECT max(ts) FROM live.staged_sensor_samples
-             )",
-            [],
-            |r| r.get(0),
-        )
+    /// The time of the newest agent token sample, whether it is in the main database or
+    /// still in the live file: every response logged up to then has been counted.
+    pub fn last_token_sample(&self) -> rusqlite::Result<Option<i64>> {
+        let mut newest = None;
+        for table in [
+            "main.sensor_samples",
+            "live.sensor_samples",
+            "live.staged_sensor_samples",
+        ] {
+            let ts: Option<i64> = self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT ts FROM {table}
+                         WHERE sensor_id IN (SELECT id FROM main.sensors WHERE kind = 'tokens')
+                         ORDER BY ts DESC LIMIT 1"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            newest = newest.max(ts);
+        }
+        Ok(newest)
     }
 
     /// Writes sensor values, as `(ts, sensor index, value)`, for sample times the
@@ -567,23 +591,44 @@ mod tests {
     }
 
     #[test]
-    fn missed_values_are_written_with_their_rollups_after_the_last_sample() {
-        let mut w = writer();
-        w.register_sensors(&[sensor("k10temp", "Tctl"), sensor("codex", "input")])
+    fn live_rows_of_removed_sensors_are_dropped_on_open() {
+        let live =
+            std::env::temp_dir().join(format!("opto-writer-orphans-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&live);
+        let mut w = Writer::new(db::open_rw_in_memory().unwrap(), Some(&live)).unwrap();
+        w.register_sensors(&[sensor("k10temp", "Tctl"), sensor("gone", "x")])
             .unwrap();
-        assert_eq!(w.last_sample().unwrap(), None);
+        w.write_missed(&[(305, 0, 1.0), (305, 1, 2.0)]).unwrap();
+        let Writer { conn, .. } = w;
+        conn.execute_batch("DELETE FROM sensors WHERE chip = 'gone'; DETACH DATABASE live")
+            .unwrap();
+
+        let w = Writer::new(conn, Some(&live)).unwrap();
+        assert_eq!(count(w.conn(), "live.sensor_samples"), 1);
+        assert_eq!(count(w.conn(), "live.sensor_rollups"), 1);
+        drop(w);
+        let _ = std::fs::remove_file(&live);
+    }
+
+    #[test]
+    fn missed_token_values_are_written_with_their_rollups() {
+        let mut w = writer();
+        let tokens = SensorSource {
+            kind: SensorKind::Tokens,
+            ..sensor("codex", "input")
+        };
+        w.register_sensors(&[sensor("k10temp", "Tctl"), tokens])
+            .unwrap();
         w.write(&sample(295, 40.0), std::iter::empty()).unwrap();
-        w.flush(300).unwrap();
-        w.write(&sample(300, 41.0), std::iter::empty()).unwrap();
-        assert_eq!(w.last_sample().unwrap(), Some(300));
+        assert_eq!(
+            w.last_token_sample().unwrap(),
+            None,
+            "only token samples mark what has been counted"
+        );
 
         w.write_missed(&[(305, 1, 0.0), (310, 1, 120.0), (310, 7, 1.0)])
             .unwrap();
-        assert_eq!(
-            w.last_sample().unwrap(),
-            Some(310),
-            "a restart does not write the same missed samples again"
-        );
+        assert_eq!(w.last_token_sample().unwrap(), Some(310));
         let rollup: (f64, f64, i64) = w
             .conn()
             .query_row(
@@ -594,6 +639,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rollup, (120.0, 120.0, 2));
+
+        w.flush(400).unwrap();
+        assert_eq!(w.last_token_sample().unwrap(), Some(310));
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub struct Tracker {
     files: HashMap<PathBuf, FileState>,
     recent: VecDeque<Box<[u8]>>,
     buf: Vec<u8>,
+    quota_at: HashMap<String, i64>,
     startup: Counting,
     primed: bool,
 }
@@ -33,6 +34,7 @@ impl Tracker {
             files: HashMap::new(),
             recent: VecDeque::with_capacity(RECENT_RESPONSES),
             buf: Vec::new(),
+            quota_at: HashMap::new(),
             startup: Counting::startup(stopped_at),
             primed: false,
         }
@@ -55,7 +57,7 @@ impl Tracker {
         } else {
             self.startup
         };
-        let mut changed = Vec::new();
+        let mut logs = Vec::new();
         for day in recent_day_dirs(&self.sessions) {
             let Ok(rd) = fs::read_dir(&day) else { continue };
             for entry in rd.flatten() {
@@ -63,17 +65,20 @@ impl Tracker {
                 if path.extension().is_none_or(|e| e != "jsonl") {
                     continue;
                 }
-                let Some((mtime, len)) = modified(&path) else {
-                    continue;
-                };
-                let state = self.files.entry(path.clone()).or_insert_with(|| FileState {
-                    tail: counting.first_tail(mtime, Tail::from_end(len)),
-                    seen: false,
-                });
-                state.seen = true;
-                if state.tail.pending(len) {
-                    changed.push((mtime, path, len));
+                if let Some((mtime, len)) = modified(&path) {
+                    logs.push((mtime, path, len));
                 }
+            }
+        }
+        let mut changed = Vec::new();
+        for (mtime, path, len) in logs {
+            let state = self.files.entry(path.clone()).or_insert_with(|| FileState {
+                tail: Tail::from_start(),
+                seen: false,
+            });
+            state.seen = true;
+            if state.tail.pending(len) {
+                changed.push((mtime, path, len));
             }
         }
         self.files.retain(|_, f| f.seen);
@@ -82,9 +87,9 @@ impl Tracker {
             let Some(state) = self.files.get_mut(&path) else {
                 continue;
             };
-            let recent = &mut self.recent;
+            let (recent, quota_at) = (&mut self.recent, &mut self.quota_at);
             state.tail.read_through(&path, len, &mut self.buf, |line| {
-                process_line(line, usage, recent, counting)
+                process_line(line, usage, recent, quota_at, counting)
             });
         }
         self.primed = true;
@@ -129,6 +134,7 @@ fn process_line(
     line: &[u8],
     usage: &mut Usage,
     recent: &mut VecDeque<Box<[u8]>>,
+    quota_at: &mut HashMap<String, i64>,
     counting: Counting,
 ) {
     match json::string(line, "type") {
@@ -152,7 +158,7 @@ fn process_line(
             let count = |key| json::integer(tokens, key).unwrap_or(0).max(0) as u64;
             counting.count(
                 usage,
-                || json::string(line, "timestamp").and_then(time::parse_rfc3339_ceil),
+                || json::string(line, "timestamp").and_then(time::parse_rfc3339),
                 count("input_tokens"),
                 count("output_tokens"),
             );
@@ -164,9 +170,10 @@ fn process_line(
             if json::string(payload, "type") != Some(b"token_count") {
                 return;
             }
-            let Some(limits) = json::value(payload, "rate_limits") else {
+            let Some(limits) = json::value(payload, "rate_limits").filter(|v| *v != b"null") else {
                 return;
             };
+            let at = json::string(line, "timestamp").and_then(time::parse_rfc3339_millis);
             for key in ["primary", "secondary"] {
                 let Some(window) = json::value(limits, key) else {
                     continue;
@@ -175,6 +182,12 @@ fn process_line(
                     continue;
                 };
                 let label = window_label(json::integer(window, "window_minutes"));
+                if let Some(at) = at {
+                    if quota_at.get(&label).is_some_and(|&newest| at < newest) {
+                        continue;
+                    }
+                    quota_at.insert(label.clone(), at);
+                }
                 let resets_at = json::integer(window, "resets_at");
                 usage.set_quota(
                     &label,
@@ -334,6 +347,65 @@ mod tests {
         );
         assert_eq!((u.input_tokens, u.output_tokens), (0, 0));
         assert_eq!(windows(&u), vec![("5h", 10.0), ("7d", 28.0)]);
+    }
+
+    fn quota_line(time: &str, used: f64) -> String {
+        window_line(time, used, 300)
+    }
+
+    fn window_line(time: &str, used: f64, minutes: i64) -> String {
+        format!(
+            r#"{{"timestamp":"{time}","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":{used},"window_minutes":{minutes},"resets_at":1}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn an_older_quota_report_does_not_replace_a_newer_one() {
+        let scratch = Scratch::copy_of("codex");
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(day_file(&scratch.0))
+            .unwrap();
+        writeln!(f, "{}", quota_line("2026-11-30T16:00:05.900Z", 50.0)).unwrap();
+        writeln!(f, "{}", window_line("2026-11-30T16:00:06Z", 1.0, 10080)).unwrap();
+        let day = recent_day_dirs(&scratch.0.join("sessions")).pop().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(
+            day.join("rollout-later.jsonl"),
+            quota_line("2026-11-30T16:00:05.100Z", 5.0)
+                + "\n"
+                + &window_line("2026-11-30T16:00:07Z", 2.0, 10080)
+                + "\n",
+        )
+        .unwrap();
+        let mut t = Tracker::new(&scratch.0, Some(0));
+        let mut u = Usage::default();
+        t.poll(&mut u);
+        assert_eq!(
+            windows(&u),
+            vec![("5h", 50.0), ("7d", 2.0)],
+            "each window keeps its newest report, to the millisecond"
+        );
+    }
+
+    #[test]
+    fn startup_finds_the_quota_behind_a_long_entry() {
+        let scratch = Scratch::copy_of("codex");
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(day_file(&scratch.0))
+            .unwrap();
+        writeln!(f, "{}", quota_line("2026-11-30T16:00:10Z", 42.0)).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"response_item","output":"{}"}}"#,
+            "x".repeat(100_000)
+        )
+        .unwrap();
+        let mut t = Tracker::new(&scratch.0, None);
+        let mut u = Usage::default();
+        t.poll(&mut u);
+        assert_eq!(windows(&u)[0], ("5h", 42.0));
     }
 
     #[test]

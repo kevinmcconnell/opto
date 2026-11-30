@@ -68,6 +68,14 @@ GROUP BY 1, 2;
     r#"
 ALTER TABLE proc_minutes ADD COLUMN rss_max INTEGER NOT NULL DEFAULT 0;
 "#,
+    r#"
+CREATE TEMP TABLE antigravity AS
+SELECT id FROM sensors WHERE chip = 'antigravity' AND kind IN ('quota', 'tokens');
+DELETE FROM sensor_samples WHERE sensor_id IN (SELECT id FROM temp.antigravity);
+DELETE FROM sensor_rollups WHERE sensor_id IN (SELECT id FROM temp.antigravity);
+DELETE FROM sensors WHERE id IN (SELECT id FROM temp.antigravity);
+DROP TABLE temp.antigravity;
+"#,
 ];
 
 /// The sample tables again, for the live database: the same columns and keys,
@@ -254,6 +262,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (300, 0));
+    }
+
+    #[test]
+    fn antigravity_migration_drops_its_sensors_and_samples() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&MIGRATIONS[..3].concat()).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sensors VALUES
+               (1, 'tokens', 'antigravity', 'input', 'tok/min'),
+               (2, 'quota', 'antigravity', 'gemini 7d', '%'),
+               (3, 'tokens', 'claude', 'input', 'tok/min');
+             INSERT INTO sensor_samples VALUES (300, 1, 5.0), (300, 2, 90.0), (300, 3, 7.0);
+             INSERT INTO sensor_rollups VALUES (300, 1, 5.0, 5.0, 1), (300, 3, 7.0, 7.0, 1);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let ids = |table: &str, column: &str| -> Vec<i64> {
+            let mut stmt = conn
+                .prepare(&format!("SELECT {column} FROM {table} ORDER BY 1"))
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(ids("sensors", "id"), vec![3]);
+        assert_eq!(ids("sensor_samples", "sensor_id"), vec![3]);
+        assert_eq!(ids("sensor_rollups", "sensor_id"), vec![3]);
     }
 
     #[test]

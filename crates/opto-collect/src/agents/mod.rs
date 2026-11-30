@@ -1,11 +1,10 @@
 //! Usage reported by AI coding agents: rate-limit windows and tokens per response.
 //!
 //! Codex writes a quota snapshot and a token record to its session log on every API
-//! response, and Claude Code and Antigravity CLI write the tokens of each response to
-//! their transcripts. Their quota reaches only a status line command, which opto ships as
-//! scripts that drop the JSON into a state directory. All are tailed here.
+//! response, and Claude Code writes the tokens of each response to its transcripts. Its
+//! quota reaches only a status line command, which opto ships as a script that drops the
+//! JSON into a state directory. All are tailed here.
 
-mod antigravity;
 mod claude;
 mod claude_transcripts;
 mod codex;
@@ -14,7 +13,7 @@ mod tail;
 mod time;
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use opto_core::SensorKind;
 use tail::Tail;
@@ -25,17 +24,15 @@ use crate::discover::{Reading, SensorSource};
 pub enum Agent {
     Claude,
     Codex,
-    Antigravity,
 }
 
 impl Agent {
-    const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
+    const ALL: [Agent; 2] = [Agent::Claude, Agent::Codex];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
-            Agent::Antigravity => "antigravity",
         }
     }
 }
@@ -109,7 +106,7 @@ impl Counting {
     fn first_tail(self, mtime: SystemTime, otherwise: Tail) -> Tail {
         match self {
             Counting::Live => Tail::from_start(),
-            Counting::After(stopped_at) if unix_secs(mtime) > stopped_at => Tail::from_start(),
+            Counting::After(stopped_at) if mtime > unix_time(stopped_at) => Tail::from_start(),
             _ => otherwise,
         }
     }
@@ -127,9 +124,8 @@ impl Counting {
     }
 }
 
-fn unix_secs(time: SystemTime) -> i64 {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+fn unix_time(secs: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64)
 }
 
 impl Usage {
@@ -152,8 +148,6 @@ pub struct AgentDirs {
     pub claude: Option<PathBuf>,
     pub claude_projects: Option<PathBuf>,
     pub codex: Option<PathBuf>,
-    pub antigravity: Option<PathBuf>,
-    pub antigravity_home: Option<PathBuf>,
 }
 
 impl AgentDirs {
@@ -173,8 +167,6 @@ impl AgentDirs {
                     .join("projects"),
             ),
             codex: Some(env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))),
-            antigravity: Some(state_home.join("opto/antigravity")),
-            antigravity_home: Some(home.join(".gemini")),
         }
     }
 }
@@ -183,22 +175,13 @@ pub struct Agents {
     claude: Option<claude::Tracker>,
     claude_transcripts: Option<claude_transcripts::Tracker>,
     codex: Option<codex::Tracker>,
-    antigravity: Option<antigravity::Tracker>,
-    usage: [Usage; 3],
+    usage: [Usage; 2],
 }
 
 impl Agents {
     /// Trackers for the agents in `dirs`. Responses made after `stopped_at`, when the
     /// collector last took a sample, are kept for `missed_samples`.
     pub fn new(dirs: &AgentDirs, stopped_at: Option<i64>) -> Self {
-        let antigravity =
-            (dirs.antigravity.is_some() || dirs.antigravity_home.is_some()).then(|| {
-                antigravity::Tracker::new(
-                    dirs.antigravity.as_deref(),
-                    dirs.antigravity_home.as_deref(),
-                    stopped_at,
-                )
-            });
         let mut agents = Agents {
             claude: dirs.claude.as_deref().map(claude::Tracker::new),
             claude_transcripts: dirs
@@ -209,7 +192,6 @@ impl Agents {
                 .codex
                 .as_deref()
                 .map(|d| codex::Tracker::new(d, stopped_at)),
-            antigravity,
             usage: Default::default(),
         };
         agents.poll();
@@ -224,7 +206,6 @@ impl Agents {
                     || self.claude_transcripts.as_ref().is_some_and(|t| t.active())
             }
             Agent::Codex => self.codex.as_ref().is_some_and(|t| t.active()),
-            Agent::Antigravity => self.antigravity.as_ref().is_some_and(|t| t.active()),
         }
     }
 
@@ -233,19 +214,12 @@ impl Agents {
     }
 
     pub fn describe(&self, agent: Agent, kind: SensorKind) -> Option<String> {
-        match agent {
-            Agent::Claude => {
-                let found: Vec<String> = [
-                    self.claude.as_ref().map(|t| t.describe()),
-                    self.claude_transcripts.as_ref().map(|t| t.describe()),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                (!found.is_empty()).then(|| found.join(" and "))
+        match (agent, kind) {
+            (Agent::Claude, SensorKind::Tokens) => {
+                self.claude_transcripts.as_ref().map(|t| t.describe())
             }
-            Agent::Codex => self.codex.as_ref().map(|t| t.describe()),
-            Agent::Antigravity => self.antigravity.as_ref().map(|t| t.describe(kind)),
+            (Agent::Claude, _) => self.claude.as_ref().map(|t| t.describe()),
+            (Agent::Codex, _) => self.codex.as_ref().map(|t| t.describe()),
         }
     }
 
@@ -297,9 +271,6 @@ impl Agents {
         if let Some(t) = &mut self.codex {
             t.poll(&mut self.usage[Agent::Codex as usize]);
         }
-        if let Some(t) = &mut self.antigravity {
-            t.poll(&mut self.usage[Agent::Antigravity as usize]);
-        }
     }
 
     /// Percent of a window still available, or all of it once the window has reset.
@@ -327,7 +298,7 @@ impl Agents {
     /// Token rates for every sample time after `after` up to `through`, `interval`
     /// seconds apart, from the responses made while the collector was stopped. Each
     /// response counts toward the first sample at or after it was made, as it would have
-    /// live, and toward the last one if it was made later still.
+    /// live; one made later still counts toward the next sample taken.
     pub fn missed_samples(&mut self, after: i64, through: i64, interval: i64) -> Vec<MissedSample> {
         let first = (after.div_euclid(interval) + 1) * interval;
         let ticks = ((through - first).div_euclid(interval) + 1).max(0) as usize;
@@ -341,8 +312,9 @@ impl Agents {
             let mut tokens = vec![(0, 0); ticks];
             for r in std::mem::take(&mut usage.missed) {
                 let tick = (r.at - first + interval - 1).div_euclid(interval).max(0) as usize;
-                if let Some(t) = tokens.get_mut(tick.min(ticks.saturating_sub(1))) {
-                    *t = (t.0 + r.input, t.1 + r.output);
+                match tokens.get_mut(tick) {
+                    Some(t) => *t = (t.0 + r.input, t.1 + r.output),
+                    None => usage.add_tokens(r.input, r.output),
                 }
             }
             for (i, (input, output)) in tokens.into_iter().enumerate() {
@@ -436,8 +408,6 @@ mod tests {
                 claude: Some(fixture("claude")),
                 claude_projects: Some(fixture("claude-projects")),
                 codex: Some(fixture("codex")),
-                antigravity: Some(fixture("antigravity")),
-                antigravity_home: Some(fixture("antigravity-home")),
             },
             None,
         );
@@ -446,13 +416,6 @@ mod tests {
         assert_eq!(q(Agent::Codex, 1), 72.0);
         assert_eq!(q(Agent::Claude, 0), 76.5);
         assert_eq!(q(Agent::Claude, 1), 58.8);
-        assert_eq!(q(Agent::Antigravity, 0), 100.0);
-        assert_eq!(q(Agent::Antigravity, 2), 82.5);
-        assert!((q(Agent::Antigravity, 3) - 91.5).abs() < 1e-9);
-        assert_eq!(
-            agents.quota(Agent::Antigravity, 2, 1_795_975_200),
-            Some(100.0),
-        );
         assert_eq!(
             agents.quota(Agent::Codex, 0, 1_790_887_470),
             Some(100.0),
@@ -476,12 +439,6 @@ mod tests {
                 s(SensorKind::Quota, "codex", "7d"),
                 s(SensorKind::Tokens, "codex", "input"),
                 s(SensorKind::Tokens, "codex", "output"),
-                s(SensorKind::Quota, "antigravity", "3p 5h"),
-                s(SensorKind::Quota, "antigravity", "3p 7d"),
-                s(SensorKind::Quota, "antigravity", "gemini 5h"),
-                s(SensorKind::Quota, "antigravity", "gemini 7d"),
-                s(SensorKind::Tokens, "antigravity", "input"),
-                s(SensorKind::Tokens, "antigravity", "output"),
             ]
         );
     }
@@ -494,8 +451,6 @@ mod tests {
                 claude: None,
                 claude_projects: None,
                 codex: Some(scratch.0.clone()),
-                antigravity: None,
-                antigravity_home: None,
             },
             None,
         );
@@ -539,8 +494,13 @@ mod tests {
             .collect();
         assert_eq!(
             inputs,
-            vec![(105, 360.0), (110, 480.0), (115, 960.0)],
-            "each response counts toward the sample after it, a late one toward the last"
+            vec![(105, 360.0), (110, 480.0), (115, 0.0)],
+            "each response counts toward the sample after it"
+        );
+        assert_eq!(
+            agents.usage(Agent::Codex).input_tokens,
+            80,
+            "a later one counts toward the next sample taken"
         );
         assert!(agents.usage(Agent::Codex).missed.is_empty());
     }
@@ -552,8 +512,6 @@ mod tests {
                 claude: Some("/nonexistent/claude".into()),
                 claude_projects: Some("/nonexistent/claude/projects".into()),
                 codex: None,
-                antigravity: Some("/nonexistent/antigravity".into()),
-                antigravity_home: Some("/nonexistent/gemini".into()),
             },
             None,
         );

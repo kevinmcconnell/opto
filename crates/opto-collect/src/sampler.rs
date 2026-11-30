@@ -245,6 +245,8 @@ pub struct Sampler {
     disk: PairCounters,
     agents: Agents,
     agent_sources: usize,
+    tokens_since: Option<i64>,
+    interval: Option<i64>,
     pub discovery: Discovery,
     pub procs: ProcTracker,
     pub sample: Sample,
@@ -280,6 +282,8 @@ impl Sampler {
             disk: PairCounters::default(),
             agents,
             agent_sources: 0,
+            tokens_since: None,
+            interval: None,
             discovery: Discovery::default(),
             procs: ProcTracker::default(),
             sample: Sample::default(),
@@ -303,6 +307,12 @@ impl Sampler {
         self.procs.totals.clear();
     }
 
+    /// The seconds between samples. Agent tokens read after a longer gap, such as a
+    /// suspend, were made within the last of them.
+    pub fn set_interval(&mut self, secs: i64) {
+        self.interval = Some(secs);
+    }
+
     /// Token rates, as `(ts, sensor index, value)`, for the sample times after `after` up
     /// to `through` that the collector missed while it was stopped.
     pub fn missed_token_samples(
@@ -321,6 +331,7 @@ impl Sampler {
                 _ => None,
             })
             .collect();
+        self.tokens_since = Some(through);
         self.agents
             .missed_samples(after, through, interval)
             .into_iter()
@@ -344,7 +355,6 @@ impl Sampler {
         self.net.reset();
         self.disk.reset();
         self.procs.reset();
-        self.agents.end_sample();
     }
 
     pub fn take(&mut self, ts: i64, dt_ms: i64) -> io::Result<()> {
@@ -407,6 +417,10 @@ impl Sampler {
         let (busy_freq, fastest_freq) = core_frequencies(self.physical_cores.iter().copied());
 
         self.agents.poll();
+        let token_ms = self
+            .tokens_since
+            .filter(|&since| ts > since)
+            .map(|since| (ts - since).min(self.interval.unwrap_or(i64::MAX)) * 1000);
         s.sensors.clear();
         for (i, src) in self.discovery.sensors.iter().enumerate() {
             let value = match &src.reading {
@@ -418,16 +432,17 @@ impl Sampler {
                 Reading::FastestFreq => fastest_freq,
                 Reading::Quota { agent, window } => self.agents.quota(*agent, *window, ts),
                 Reading::Tokens { agent, direction } => {
-                    self.agents.tokens(*agent, *direction, dt_ms)
+                    token_ms.and_then(|ms| self.agents.tokens(*agent, *direction, ms))
                 }
             };
             if let Some(v) = value {
                 s.sensors.push((i, v));
             }
         }
-        if dt_ms > 0 {
+        if token_ms.is_some() {
             self.agents.end_sample();
         }
+        self.tokens_since = self.tokens_since.max(Some(ts));
 
         self.sample_procs()
     }
@@ -691,6 +706,44 @@ mod tests {
     }
 
     #[test]
+    fn tokens_read_after_a_suspend_are_rated_over_one_interval() {
+        let dir = std::env::temp_dir().join(format!("opto-sampler-suspend-{}", std::process::id()));
+        let day = dir.join("sessions/2026/11/30");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&day).unwrap();
+        let log = day.join("rollout-a.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let agents = Agents::new(
+            &crate::agents::AgentDirs {
+                codex: Some(dir.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut s = Sampler::new(&fixtures.join("amd"), 100, 4096, agents);
+        s.set_interval(5);
+        s.take(1000, 0).unwrap();
+        s.take(1005, 5000).unwrap();
+
+        std::fs::write(
+            &log,
+            r#"{"timestamp":"2026-11-30T16:00:00Z","type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":50,"output_tokens":5}}}
+"#,
+        )
+        .unwrap();
+        s.take(4605, 3_600_000).unwrap();
+        let input = s
+            .discovery
+            .sensors
+            .iter()
+            .position(|x| x.chip == "codex" && x.label == "input")
+            .unwrap();
+        assert!(s.sample.sensors.contains(&(input, 600.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sampler_reads_fixture_tree() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let agents = Agents::new(
@@ -698,8 +751,6 @@ mod tests {
                 claude: Some(fixtures.join("agents/claude")),
                 claude_projects: Some(fixtures.join("agents/claude-projects")),
                 codex: Some(fixtures.join("agents/codex")),
-                antigravity: Some(fixtures.join("agents/antigravity")),
-                antigravity_home: Some(fixtures.join("agents/antigravity-home")),
             },
             None,
         );
@@ -759,11 +810,6 @@ mod tests {
         };
         assert!(first.sensors.contains(&(agent("codex", "7d"), 72.0)));
         assert!(first.sensors.contains(&(agent("claude", "5h"), 76.5)));
-        assert!(
-            first
-                .sensors
-                .contains(&(agent("antigravity", "gemini 5h"), 82.5))
-        );
         assert!(
             first.sensors.iter().all(|x| x.0 != agent("codex", "input")),
             "no token rate without an interval"

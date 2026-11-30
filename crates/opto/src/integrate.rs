@@ -1,6 +1,5 @@
-//! `opto setup` / `opto remove` for Claude Code and Antigravity CLI: point their
-//! status line at opto's helper script, or take it away again, touching nothing
-//! else in their settings file.
+//! `opto setup` / `opto remove` for Claude Code: point its status line at opto's
+//! helper script, or take it away again, touching nothing else in its settings file.
 
 use std::fs;
 use std::io::Write;
@@ -15,19 +14,11 @@ const KEY: &str = "statusLine";
 struct Target {
     name: &'static str,
     command: &'static str,
-    stack_with_default: bool,
 }
 
 const CLAUDE: Target = Target {
     name: "Claude Code",
     command: "opto-claude-statusline",
-    stack_with_default: false,
-};
-
-const ANTIGRAVITY: Target = Target {
-    name: "Antigravity CLI",
-    command: "opto-antigravity-statusline",
-    stack_with_default: true,
 };
 
 #[derive(Debug, PartialEq)]
@@ -43,16 +34,6 @@ pub fn claude(action: Action) -> i32 {
 
 pub fn claude_installed() -> bool {
     claude_settings_path().parent().is_some_and(Path::is_dir)
-}
-
-pub fn antigravity(action: Action) -> i32 {
-    apply(&ANTIGRAVITY, &antigravity_settings_path(), action)
-}
-
-pub fn antigravity_installed() -> bool {
-    antigravity_settings_path()
-        .parent()
-        .is_some_and(Path::is_dir)
 }
 
 fn apply(target: &Target, path: &Path, action: Action) -> i32 {
@@ -128,11 +109,6 @@ fn claude_settings_path() -> PathBuf {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
         });
     dir.join("settings.json")
-}
-
-fn antigravity_settings_path() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join(".gemini/antigravity-cli/settings.json")
 }
 
 fn parse(text: &str) -> Result<serde_json::Map<String, Value>, String> {
@@ -212,7 +188,7 @@ fn plan_configure(
     command: &str,
 ) -> Result<Outcome, String> {
     let Some(text) = existing.filter(|t| !t.trim().is_empty()) else {
-        return Ok(Outcome::Write(fresh(target, command)));
+        return Ok(Outcome::Write(fresh(command)));
     };
     let map = parse(text)?;
     if let Some(status_line) = map.get(KEY) {
@@ -224,7 +200,7 @@ fn plan_configure(
         });
     }
     if map.is_empty() {
-        return Ok(Outcome::Write(fresh(target, command)));
+        return Ok(Outcome::Write(fresh(command)));
     }
 
     let close = text.rfind('}').ok_or("no closing brace")?;
@@ -233,13 +209,13 @@ fn plan_configure(
     let json = serde_json::to_string(command).expect("strings serialize");
     let new = if body.contains('\n') {
         let indent = indent_of(body);
-        format!("{body},\n{}{after}", entry(target, indent, &json))
+        format!("{body},\n{}{after}", entry(indent, &json))
     } else {
-        format!("{body},{}{after}", inline_entry(target, &json))
+        format!("{body},{}{after}", inline_entry(&json))
     };
 
     let mut expected = map;
-    expected.insert(KEY.into(), status_line(target, command));
+    expected.insert(KEY.into(), status_line(command));
     check(new, &expected, "add")
 }
 
@@ -345,44 +321,26 @@ fn string_end(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn status_line(target: &Target, command: &str) -> Value {
-    if target.stack_with_default {
-        serde_json::json!({ "type": "command", "command": command, "stack_with_default": true })
-    } else {
-        serde_json::json!({ "type": "command", "command": command })
-    }
+fn status_line(command: &str) -> Value {
+    serde_json::json!({ "type": "command", "command": command })
 }
 
-fn fresh(target: &Target, command: &str) -> String {
+fn fresh(command: &str) -> String {
     let json = serde_json::to_string(command).expect("strings serialize");
-    format!("{{\n{}}}\n", entry(target, "  ", &json))
+    format!("{{\n{}}}\n", entry("  ", &json))
 }
 
-fn entry(target: &Target, indent: &str, command: &str) -> String {
-    if target.stack_with_default {
-        format!(
-            "{indent}\"{KEY}\": {{\n\
-             {indent}{indent}\"type\": \"command\",\n\
-             {indent}{indent}\"command\": {command},\n\
-             {indent}{indent}\"stack_with_default\": true\n\
-             {indent}}}\n"
-        )
-    } else {
-        format!(
-            "{indent}\"{KEY}\": {{\n\
-             {indent}{indent}\"type\": \"command\",\n\
-             {indent}{indent}\"command\": {command}\n\
-             {indent}}}\n"
-        )
-    }
+fn entry(indent: &str, command: &str) -> String {
+    format!(
+        "{indent}\"{KEY}\": {{\n\
+         {indent}{indent}\"type\": \"command\",\n\
+         {indent}{indent}\"command\": {command}\n\
+         {indent}}}\n"
+    )
 }
 
-fn inline_entry(target: &Target, command: &str) -> String {
-    if target.stack_with_default {
-        format!(r#""{KEY}":{{"type":"command","command":{command},"stack_with_default":true}}"#)
-    } else {
-        format!(r#""{KEY}":{{"type":"command","command":{command}}}"#)
-    }
+fn inline_entry(command: &str) -> String {
+    format!(r#""{KEY}":{{"type":"command","command":{command}}}"#)
 }
 
 /// The indentation of the first key, so the new one lines up with it.
@@ -605,40 +563,6 @@ mod tests {
             CLAUDE.command
         ));
         assert!(!is_ours("/x/opto-claude-statusline';'", CLAUDE.command));
-    }
-
-    #[test]
-    fn antigravity_sets_stack_with_default_and_round_trips() {
-        let existing = "{\n  \"trustedWorkspaces\": [\n    \"/home/user/project\"\n  ]\n}\n";
-        let text = configured_with(&ANTIGRAVITY, Some(existing), ANTIGRAVITY.command);
-        assert_eq!(
-            text,
-            "{\n  \"trustedWorkspaces\": [\n    \"/home/user/project\"\n  ],\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"opto-antigravity-statusline\",\n    \"stack_with_default\": true\n  }\n}\n"
-        );
-        assert_eq!(
-            plan_configure(&ANTIGRAVITY, Some(&text), ANTIGRAVITY.command),
-            Ok(Outcome::Unchanged)
-        );
-        assert_eq!(removed(&ANTIGRAVITY, &text), existing);
-
-        let normalized = "{\n  \"statusLine\": {\n    \"command\": \"opto-antigravity-statusline\",\n    \"stack_with_default\": true\n  },\n  \"trustedWorkspaces\": []\n}\n";
-        assert_eq!(
-            plan_configure(&ANTIGRAVITY, Some(normalized), ANTIGRAVITY.command),
-            Ok(Outcome::Unchanged)
-        );
-        assert_eq!(
-            removed(&ANTIGRAVITY, normalized),
-            "{\n  \"trustedWorkspaces\": []\n}\n"
-        );
-
-        assert_eq!(
-            configured_with(
-                &ANTIGRAVITY,
-                Some(r#"{"model":"gemini"}"#),
-                ANTIGRAVITY.command
-            ),
-            r#"{"model":"gemini","statusLine":{"type":"command","command":"opto-antigravity-statusline","stack_with_default":true}}"#
-        );
     }
 
     #[test]
