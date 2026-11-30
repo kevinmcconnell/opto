@@ -95,6 +95,31 @@ impl Writer {
     /// rollup or minute row, so a bucket split by a restart adds up
     /// correctly. Rows whose sensor or process name is gone from main are
     /// dropped rather than failing the merge on a foreign key.
+    /// The time of the newest sample, of the system or of a sensor alone, whether it is
+    /// in the main database or still in the live file.
+    pub fn last_sample(&self) -> rusqlite::Result<Option<i64>> {
+        self.conn.query_row(
+            "SELECT max(ts) FROM (
+               SELECT max(ts) AS ts FROM main.sys_samples
+               UNION ALL SELECT max(ts) FROM live.sys_samples
+               UNION ALL SELECT max(ts) FROM live.staged_sys_samples
+               UNION ALL SELECT max(ts) FROM main.sensor_samples
+               UNION ALL SELECT max(ts) FROM live.sensor_samples
+               UNION ALL SELECT max(ts) FROM live.staged_sensor_samples
+             )",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// Writes sensor values, as `(ts, sensor index, value)`, for sample times the
+    /// collector missed, where only those sensors have anything to say.
+    pub fn write_missed(&mut self, values: &[(i64, usize, f64)]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        write_sensor_values(&tx, &self.sensor_ids, values.iter().copied())?;
+        tx.commit()
+    }
+
     pub fn flush(&mut self, before: i64) -> rusqlite::Result<()> {
         let merged: i64 = db::get_meta(&self.conn, FLUSHED_BATCH_META)?
             .and_then(|v| v.parse().ok())
@@ -154,6 +179,32 @@ impl Writer {
     }
 }
 
+fn write_sensor_values(
+    tx: &Transaction,
+    sensor_ids: &[i64],
+    values: impl Iterator<Item = (i64, usize, f64)>,
+) -> rusqlite::Result<()> {
+    let mut sensor_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO live.sensor_samples (ts, sensor_id, value) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut rollup_stmt = tx.prepare_cached(
+        "INSERT INTO live.sensor_rollups (ts, sensor_id, total, peak, samples) VALUES (?1, ?2, ?3, ?3, 1)
+         ON CONFLICT (ts, sensor_id) DO UPDATE SET
+           total = total + excluded.total,
+           peak = max(peak, excluded.peak),
+           samples = samples + 1",
+    )?;
+    for (ts, i, value) in values {
+        if let Some(&id) = sensor_ids.get(i)
+            && sensor_stmt.execute((ts, id, value))? > 0
+        {
+            let rollup = ts.div_euclid(SENSOR_ROLLUP_SECS) * SENSOR_ROLLUP_SECS;
+            rollup_stmt.execute((rollup, id, value))?;
+        }
+    }
+    Ok(())
+}
+
 fn write_sample<'a>(
     tx: &Transaction,
     sensor_ids: &[i64],
@@ -188,24 +239,11 @@ fn write_sample<'a>(
         return Ok(());
     }
 
-    let mut sensor_stmt = tx.prepare_cached(
-        "INSERT OR IGNORE INTO live.sensor_samples (ts, sensor_id, value) VALUES (?1, ?2, ?3)",
+    write_sensor_values(
+        tx,
+        sensor_ids,
+        s.sensors.iter().map(|&(i, value)| (s.ts, i, value)),
     )?;
-    let rollup = s.ts.div_euclid(SENSOR_ROLLUP_SECS) * SENSOR_ROLLUP_SECS;
-    let mut rollup_stmt = tx.prepare_cached(
-        "INSERT INTO live.sensor_rollups (ts, sensor_id, total, peak, samples) VALUES (?1, ?2, ?3, ?3, 1)
-         ON CONFLICT (ts, sensor_id) DO UPDATE SET
-           total = total + excluded.total,
-           peak = max(peak, excluded.peak),
-           samples = samples + 1",
-    )?;
-    for &(i, value) in &s.sensors {
-        if let Some(&id) = sensor_ids.get(i)
-            && sensor_stmt.execute((s.ts, id, value))? > 0
-        {
-            rollup_stmt.execute((rollup, id, value))?;
-        }
-    }
 
     let minute = s.ts.div_euclid(60) * 60;
     let mut proc_stmt = tx.prepare_cached(
@@ -526,6 +564,36 @@ mod tests {
             query::top_procs(w.conn(), 120, 120, 10).unwrap()[0].ticks,
             50
         );
+    }
+
+    #[test]
+    fn missed_values_are_written_with_their_rollups_after_the_last_sample() {
+        let mut w = writer();
+        w.register_sensors(&[sensor("k10temp", "Tctl"), sensor("codex", "input")])
+            .unwrap();
+        assert_eq!(w.last_sample().unwrap(), None);
+        w.write(&sample(295, 40.0), std::iter::empty()).unwrap();
+        w.flush(300).unwrap();
+        w.write(&sample(300, 41.0), std::iter::empty()).unwrap();
+        assert_eq!(w.last_sample().unwrap(), Some(300));
+
+        w.write_missed(&[(305, 1, 0.0), (310, 1, 120.0), (310, 7, 1.0)])
+            .unwrap();
+        assert_eq!(
+            w.last_sample().unwrap(),
+            Some(310),
+            "a restart does not write the same missed samples again"
+        );
+        let rollup: (f64, f64, i64) = w
+            .conn()
+            .query_row(
+                "SELECT total, peak, samples FROM live.sensor_rollups r
+                 JOIN sensors s ON s.id = r.sensor_id WHERE s.label = 'input'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rollup, (120.0, 120.0, 2));
     }
 
     #[test]

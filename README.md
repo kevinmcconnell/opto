@@ -90,10 +90,13 @@ something.
 `~/.codex/sessions` (or `$CODEX_HOME/sessions`), which carry a quota snapshot
 and a token count with every response.
 
-**Claude Code** does not persist its quota anywhere, but it pipes the data to a
-status line command after every assistant message. `make install` puts
-`opto-claude-statusline` in `~/.local/bin`; it saves that JSON under
-`~/.local/state/opto/claude/`, one line per update, and prints nothing.
+**Claude Code** tokens come from its session transcripts under
+`~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`), subagents
+included, which record the usage of every response. Claude Code does not
+persist its quota anywhere, but it pipes the quota to a status line command.
+`make install` puts `opto-claude-statusline` in `~/.local/bin`; it saves
+that JSON under `~/.local/state/opto/claude/`, one line per update, and
+prints nothing.
 
 `make install` also runs `opto setup claude`, which sets the status line
 in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`):
@@ -140,6 +143,11 @@ other status line alone.
 The Claude Code rate-limit fields appear only on claude.ai Pro and Max
 subscriptions. Antigravity CLI reports quota updates in interactive TUI
 sessions.
+
+Token counts survive a stopped collector. When it starts again, it reads the
+responses the agents logged after its last sample and records their tokens at
+the times they were made, so a restart or a reboot leaves no hole in the token
+chart.
 
 ## Releasing
 

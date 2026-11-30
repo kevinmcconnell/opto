@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::tail::Tail;
-use super::{Quota, Usage, json, modified};
+use super::{Counting, Quota, Usage, json, modified, time};
 
 const DAYS_WATCHED: usize = 7;
 const RECENT_RESPONSES: usize = 64;
@@ -17,6 +17,7 @@ pub struct Tracker {
     files: HashMap<PathBuf, FileState>,
     recent: VecDeque<Box<[u8]>>,
     buf: Vec<u8>,
+    startup: Counting,
     primed: bool,
 }
 
@@ -26,12 +27,13 @@ struct FileState {
 }
 
 impl Tracker {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, stopped_at: Option<i64>) -> Self {
         Tracker {
             sessions: root.join("sessions"),
             files: HashMap::new(),
             recent: VecDeque::with_capacity(RECENT_RESPONSES),
             buf: Vec::new(),
+            startup: Counting::startup(stopped_at),
             primed: false,
         }
     }
@@ -48,6 +50,11 @@ impl Tracker {
         for f in self.files.values_mut() {
             f.seen = false;
         }
+        let counting = if self.primed {
+            Counting::Live
+        } else {
+            self.startup
+        };
         let mut changed = Vec::new();
         for day in recent_day_dirs(&self.sessions) {
             let Ok(rd) = fs::read_dir(&day) else { continue };
@@ -59,13 +66,8 @@ impl Tracker {
                 let Some((mtime, len)) = modified(&path) else {
                     continue;
                 };
-                let primed = self.primed;
                 let state = self.files.entry(path.clone()).or_insert_with(|| FileState {
-                    tail: if primed {
-                        Tail::from_start()
-                    } else {
-                        Tail::from_end(len)
-                    },
+                    tail: counting.first_tail(mtime, Tail::from_end(len)),
                     seen: false,
                 });
                 state.seen = true;
@@ -80,9 +82,9 @@ impl Tracker {
             let Some(state) = self.files.get_mut(&path) else {
                 continue;
             };
-            let (recent, count_tokens) = (&mut self.recent, self.primed);
-            state.tail.read(&path, len, &mut self.buf, |line| {
-                process_line(line, usage, recent, count_tokens)
+            let recent = &mut self.recent;
+            state.tail.read_through(&path, len, &mut self.buf, |line| {
+                process_line(line, usage, recent, counting)
             });
         }
         self.primed = true;
@@ -127,10 +129,10 @@ fn process_line(
     line: &[u8],
     usage: &mut Usage,
     recent: &mut VecDeque<Box<[u8]>>,
-    count_tokens: bool,
+    counting: Counting,
 ) {
     match json::string(line, "type") {
-        Some(b"token_usage_record") if count_tokens => {
+        Some(b"token_usage_record") => {
             let Some(payload) = json::value(line, "payload") else {
                 return;
             };
@@ -148,7 +150,12 @@ fn process_line(
                 return;
             };
             let count = |key| json::integer(tokens, key).unwrap_or(0).max(0) as u64;
-            usage.add_tokens(count("input_tokens"), count("output_tokens"));
+            counting.count(
+                usage,
+                || json::string(line, "timestamp").and_then(time::parse_rfc3339_ceil),
+                count("input_tokens"),
+                count("output_tokens"),
+            );
         }
         Some(b"event_msg") => {
             let Some(payload) = json::value(line, "payload") else {
@@ -219,7 +226,7 @@ mod tests {
 
     #[test]
     fn startup_reads_quota_but_not_old_tokens() {
-        let mut t = Tracker::new(&fixture("codex"));
+        let mut t = Tracker::new(&fixture("codex"), None);
         assert!(t.active());
         let mut u = Usage::default();
         t.poll(&mut u);
@@ -231,7 +238,7 @@ mod tests {
     #[test]
     fn appended_records_count_once_and_null_limits_keep_quota() {
         let scratch = Scratch::copy_of("codex");
-        let mut t = Tracker::new(&scratch.0);
+        let mut t = Tracker::new(&scratch.0, None);
         let mut u = Usage::default();
         t.poll(&mut u);
 
@@ -257,7 +264,11 @@ mod tests {
         )
         .unwrap();
         t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (1017, 58));
+        assert_eq!(
+            (u.input_tokens, u.output_tokens),
+            (1010, 51),
+            "a response already read at startup does not count again"
+        );
         assert_eq!(windows(&u), vec![("5h", 10.0), ("7d", 28.0)]);
 
         writeln!(
@@ -273,7 +284,7 @@ mod tests {
         t.poll(&mut u);
         assert_eq!(
             (u.input_tokens, u.output_tokens),
-            (1022, 63),
+            (1015, 56),
             "a line finished later is read once complete"
         );
         assert_eq!(windows(&u), vec![("5h", 11.0), ("7d", 29.5)]);
@@ -282,7 +293,7 @@ mod tests {
     #[test]
     fn new_session_files_count_from_the_start() {
         let scratch = Scratch::copy_of("codex");
-        let mut t = Tracker::new(&scratch.0);
+        let mut t = Tracker::new(&scratch.0, None);
         let mut u = Usage::default();
         t.poll(&mut u);
         let day = recent_day_dirs(&scratch.0.join("sessions")).pop().unwrap();
@@ -294,6 +305,35 @@ mod tests {
         .unwrap();
         t.poll(&mut u);
         assert_eq!((u.input_tokens, u.output_tokens), (3, 4));
+    }
+
+    #[test]
+    fn startup_keeps_the_responses_made_after_the_collector_stopped() {
+        let scratch = Scratch::copy_of("codex");
+        let record = |id: &str, time: &str| {
+            format!(
+                r#"{{"timestamp":"{time}","ordinal":1,"type":"token_usage_record","payload":{{"response_id":"{id}","usage":{{"input_tokens":9,"output_tokens":2}}}}}}"#
+            )
+        };
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(day_file(&scratch.0))
+            .unwrap();
+        writeln!(f, "{}", record("resp_old", "2026-11-30T15:59:59Z")).unwrap();
+        writeln!(f, "{}", record("resp_new", "2026-11-30T16:00:10.250Z")).unwrap();
+        let mut t = Tracker::new(&scratch.0, Some(1_796_054_400));
+        let mut u = Usage::default();
+        t.poll(&mut u);
+        assert_eq!(
+            u.missed,
+            vec![super::super::Response {
+                at: 1_796_054_411,
+                input: 9,
+                output: 2
+            }]
+        );
+        assert_eq!((u.input_tokens, u.output_tokens), (0, 0));
+        assert_eq!(windows(&u), vec![("5h", 10.0), ("7d", 28.0)]);
     }
 
     #[test]

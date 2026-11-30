@@ -303,6 +303,36 @@ impl Sampler {
         self.procs.totals.clear();
     }
 
+    /// Token rates, as `(ts, sensor index, value)`, for the sample times after `after` up
+    /// to `through` that the collector missed while it was stopped.
+    pub fn missed_token_samples(
+        &mut self,
+        after: i64,
+        through: i64,
+        interval: i64,
+    ) -> Vec<(i64, usize, f64)> {
+        let sensors: Vec<_> = self
+            .discovery
+            .sensors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s.reading {
+                Reading::Tokens { agent, direction } => Some((agent, direction, i)),
+                _ => None,
+            })
+            .collect();
+        self.agents
+            .missed_samples(after, through, interval)
+            .into_iter()
+            .filter_map(|m| {
+                sensors
+                    .iter()
+                    .find(|&&(agent, direction, _)| agent == m.agent && direction == m.direction)
+                    .map(|&(_, _, i)| (m.ts, i, m.tokens_per_min))
+            })
+            .collect()
+    }
+
     /// An agent has reported a rate-limit window that has no sensor yet.
     pub fn has_new_sources(&self) -> bool {
         self.agents.source_count() != self.agent_sources
@@ -395,7 +425,9 @@ impl Sampler {
                 s.sensors.push((i, v));
             }
         }
-        self.agents.end_sample();
+        if dt_ms > 0 {
+            self.agents.end_sample();
+        }
 
         self.sample_procs()
     }
@@ -661,12 +693,16 @@ mod tests {
     #[test]
     fn sampler_reads_fixture_tree() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let agents = Agents::new(&crate::agents::AgentDirs {
-            claude: Some(fixtures.join("agents/claude")),
-            codex: Some(fixtures.join("agents/codex")),
-            antigravity: Some(fixtures.join("agents/antigravity")),
-            antigravity_home: Some(fixtures.join("agents/antigravity-home")),
-        });
+        let agents = Agents::new(
+            &crate::agents::AgentDirs {
+                claude: Some(fixtures.join("agents/claude")),
+                claude_projects: Some(fixtures.join("agents/claude-projects")),
+                codex: Some(fixtures.join("agents/codex")),
+                antigravity: Some(fixtures.join("agents/antigravity")),
+                antigravity_home: Some(fixtures.join("agents/antigravity-home")),
+            },
+            None,
+        );
         let mut s = Sampler::new(&fixtures.join("amd"), 100, 4096, agents);
         s.take(1000, 0).unwrap();
         let first = s.sample.clone();

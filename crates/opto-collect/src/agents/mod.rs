@@ -1,19 +1,23 @@
 //! Usage reported by AI coding agents: rate-limit windows and tokens per response.
 //!
 //! Codex writes a quota snapshot and a token record to its session log on every API
-//! response. Claude Code and Antigravity CLI pipe the same data to a status line command,
-//! which opto ships as scripts that drop the JSON into a state directory. All are tailed here.
+//! response, and Claude Code and Antigravity CLI write the tokens of each response to
+//! their transcripts. Their quota reaches only a status line command, which opto ships as
+//! scripts that drop the JSON into a state directory. All are tailed here.
 
 mod antigravity;
 mod claude;
+mod claude_transcripts;
 mod codex;
 mod json;
 mod tail;
+mod time;
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use opto_core::SensorKind;
+use tail::Tail;
 
 use crate::discover::{Reading, SensorSource};
 
@@ -58,13 +62,74 @@ pub struct Quota {
     pub resets_at: Option<i64>,
 }
 
-/// What one agent has reported: its windows in the order first seen, and the tokens of
-/// the responses observed since the last sample.
+/// What one agent has reported: its windows in the order first seen, the tokens of the
+/// responses observed since the last sample, and the responses made while the collector
+/// was stopped.
 #[derive(Debug, Default, PartialEq)]
 pub struct Usage {
     pub windows: Vec<(String, Quota)>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub missed: Vec<Response>,
+}
+
+/// An agent's token rate at a sample time the collector missed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MissedSample {
+    pub ts: i64,
+    pub agent: Agent,
+    pub direction: Direction,
+    pub tokens_per_min: f64,
+}
+
+/// The tokens of one response, and when it was made, in Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Response {
+    pub at: i64,
+    pub input: u64,
+    pub output: u64,
+}
+
+/// How a reader counts the responses it reads: not at all, only those made after the
+/// collector stopped at the given time, or all of them, as they arrive.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Counting {
+    Nothing,
+    After(i64),
+    Live,
+}
+
+impl Counting {
+    fn startup(stopped_at: Option<i64>) -> Self {
+        stopped_at.map_or(Counting::Nothing, Counting::After)
+    }
+
+    /// Where to start a file first seen now: at its start once live, or when it changed
+    /// after the collector stopped, and at `otherwise` before that.
+    fn first_tail(self, mtime: SystemTime, otherwise: Tail) -> Tail {
+        match self {
+            Counting::Live => Tail::from_start(),
+            Counting::After(stopped_at) if unix_secs(mtime) > stopped_at => Tail::from_start(),
+            _ => otherwise,
+        }
+    }
+
+    fn count(self, usage: &mut Usage, at: impl FnOnce() -> Option<i64>, input: u64, output: u64) {
+        match self {
+            Counting::Nothing => {}
+            Counting::Live => usage.add_tokens(input, output),
+            Counting::After(stopped_at) => {
+                if let Some(at) = at().filter(|&at| at > stopped_at) {
+                    usage.missed.push(Response { at, input, output });
+                }
+            }
+        }
+    }
+}
+
+fn unix_secs(time: SystemTime) -> i64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 impl Usage {
@@ -85,6 +150,7 @@ impl Usage {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentDirs {
     pub claude: Option<PathBuf>,
+    pub claude_projects: Option<PathBuf>,
     pub codex: Option<PathBuf>,
     pub antigravity: Option<PathBuf>,
     pub antigravity_home: Option<PathBuf>,
@@ -101,6 +167,11 @@ impl AgentDirs {
         let state_home = env_dir("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
         AgentDirs {
             claude: Some(state_home.join("opto/claude")),
+            claude_projects: Some(
+                env_dir("CLAUDE_CONFIG_DIR")
+                    .unwrap_or_else(|| home.join(".claude"))
+                    .join("projects"),
+            ),
             codex: Some(env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))),
             antigravity: Some(state_home.join("opto/antigravity")),
             antigravity_home: Some(home.join(".gemini")),
@@ -110,23 +181,34 @@ impl AgentDirs {
 
 pub struct Agents {
     claude: Option<claude::Tracker>,
+    claude_transcripts: Option<claude_transcripts::Tracker>,
     codex: Option<codex::Tracker>,
     antigravity: Option<antigravity::Tracker>,
     usage: [Usage; 3],
 }
 
 impl Agents {
-    pub fn new(dirs: &AgentDirs) -> Self {
+    /// Trackers for the agents in `dirs`. Responses made after `stopped_at`, when the
+    /// collector last took a sample, are kept for `missed_samples`.
+    pub fn new(dirs: &AgentDirs, stopped_at: Option<i64>) -> Self {
         let antigravity =
             (dirs.antigravity.is_some() || dirs.antigravity_home.is_some()).then(|| {
                 antigravity::Tracker::new(
                     dirs.antigravity.as_deref(),
                     dirs.antigravity_home.as_deref(),
+                    stopped_at,
                 )
             });
         let mut agents = Agents {
             claude: dirs.claude.as_deref().map(claude::Tracker::new),
-            codex: dirs.codex.as_deref().map(codex::Tracker::new),
+            claude_transcripts: dirs
+                .claude_projects
+                .as_deref()
+                .map(|d| claude_transcripts::Tracker::new(d, stopped_at)),
+            codex: dirs
+                .codex
+                .as_deref()
+                .map(|d| codex::Tracker::new(d, stopped_at)),
             antigravity,
             usage: Default::default(),
         };
@@ -137,7 +219,10 @@ impl Agents {
 
     fn present(&self, agent: Agent) -> bool {
         match agent {
-            Agent::Claude => self.claude.as_ref().is_some_and(|t| t.active()),
+            Agent::Claude => {
+                self.claude.as_ref().is_some_and(|t| t.active())
+                    || self.claude_transcripts.as_ref().is_some_and(|t| t.active())
+            }
             Agent::Codex => self.codex.as_ref().is_some_and(|t| t.active()),
             Agent::Antigravity => self.antigravity.as_ref().is_some_and(|t| t.active()),
         }
@@ -149,7 +234,16 @@ impl Agents {
 
     pub fn describe(&self, agent: Agent, kind: SensorKind) -> Option<String> {
         match agent {
-            Agent::Claude => self.claude.as_ref().map(|t| t.describe()),
+            Agent::Claude => {
+                let found: Vec<String> = [
+                    self.claude.as_ref().map(|t| t.describe()),
+                    self.claude_transcripts.as_ref().map(|t| t.describe()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                (!found.is_empty()).then(|| found.join(" and "))
+            }
             Agent::Codex => self.codex.as_ref().map(|t| t.describe()),
             Agent::Antigravity => self.antigravity.as_ref().map(|t| t.describe(kind)),
         }
@@ -197,6 +291,9 @@ impl Agents {
         if let Some(t) = &mut self.claude {
             t.poll(&mut self.usage[Agent::Claude as usize]);
         }
+        if let Some(t) = &mut self.claude_transcripts {
+            t.poll(&mut self.usage[Agent::Claude as usize]);
+        }
         if let Some(t) = &mut self.codex {
             t.poll(&mut self.usage[Agent::Codex as usize]);
         }
@@ -225,6 +322,42 @@ impl Agents {
             Direction::Output => u.output_tokens,
         };
         Some(n as f64 * 60_000.0 / dt_ms as f64)
+    }
+
+    /// Token rates for every sample time after `after` up to `through`, `interval`
+    /// seconds apart, from the responses made while the collector was stopped. Each
+    /// response counts toward the first sample at or after it was made, as it would have
+    /// live, and toward the last one if it was made later still.
+    pub fn missed_samples(&mut self, after: i64, through: i64, interval: i64) -> Vec<MissedSample> {
+        let first = (after.div_euclid(interval) + 1) * interval;
+        let ticks = ((through - first).div_euclid(interval) + 1).max(0) as usize;
+        let mut out = Vec::new();
+        let present: Vec<Agent> = Agent::ALL
+            .into_iter()
+            .filter(|a| self.present(*a))
+            .collect();
+        for agent in present {
+            let usage = &mut self.usage[agent as usize];
+            let mut tokens = vec![(0, 0); ticks];
+            for r in std::mem::take(&mut usage.missed) {
+                let tick = (r.at - first + interval - 1).div_euclid(interval).max(0) as usize;
+                if let Some(t) = tokens.get_mut(tick.min(ticks.saturating_sub(1))) {
+                    *t = (t.0 + r.input, t.1 + r.output);
+                }
+            }
+            for (i, (input, output)) in tokens.into_iter().enumerate() {
+                let ts = first + i as i64 * interval;
+                for (direction, n) in [(Direction::Input, input), (Direction::Output, output)] {
+                    out.push(MissedSample {
+                        ts,
+                        agent,
+                        direction,
+                        tokens_per_min: n as f64 * 60.0 / interval as f64,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn end_sample(&mut self) {
@@ -298,12 +431,16 @@ mod tests {
 
     #[test]
     fn fixture_agents_report_quota_and_no_startup_tokens() {
-        let agents = Agents::new(&AgentDirs {
-            claude: Some(fixture("claude")),
-            codex: Some(fixture("codex")),
-            antigravity: Some(fixture("antigravity")),
-            antigravity_home: Some(fixture("antigravity-home")),
-        });
+        let agents = Agents::new(
+            &AgentDirs {
+                claude: Some(fixture("claude")),
+                claude_projects: Some(fixture("claude-projects")),
+                codex: Some(fixture("codex")),
+                antigravity: Some(fixture("antigravity")),
+                antigravity_home: Some(fixture("antigravity-home")),
+            },
+            None,
+        );
         let q = |agent, w| agents.quota(agent, w, 0).unwrap();
         assert_eq!(q(Agent::Codex, 0), 90.0);
         assert_eq!(q(Agent::Codex, 1), 72.0);
@@ -352,12 +489,16 @@ mod tests {
     #[test]
     fn a_new_window_changes_the_source_count() {
         let scratch = Scratch::copy_of("codex");
-        let mut agents = Agents::new(&AgentDirs {
-            claude: None,
-            codex: Some(scratch.0.clone()),
-            antigravity: None,
-            antigravity_home: None,
-        });
+        let mut agents = Agents::new(
+            &AgentDirs {
+                claude: None,
+                claude_projects: None,
+                codex: Some(scratch.0.clone()),
+                antigravity: None,
+                antigravity_home: None,
+            },
+            None,
+        );
         assert_eq!(agents.source_count(), 4);
         assert_eq!(agents.sources().len(), 4);
         let day = scratch.0.join("sessions/2026/10/01");
@@ -373,14 +514,54 @@ mod tests {
     }
 
     #[test]
+    fn missed_responses_fill_every_missed_sample() {
+        let scratch = Scratch::copy_of("codex");
+        let mut agents = Agents::new(
+            &AgentDirs {
+                codex: Some(scratch.0.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let missed = &mut agents.usage[Agent::Codex as usize].missed;
+        for (at, input) in [(101, 10), (105, 20), (106, 40), (999, 80)] {
+            missed.push(Response {
+                at,
+                input,
+                output: 1,
+            });
+        }
+        let inputs: Vec<(i64, f64)> = agents
+            .missed_samples(100, 115, 5)
+            .into_iter()
+            .filter(|m| m.agent == Agent::Codex && m.direction == Direction::Input)
+            .map(|m| (m.ts, m.tokens_per_min))
+            .collect();
+        assert_eq!(
+            inputs,
+            vec![(105, 360.0), (110, 480.0), (115, 960.0)],
+            "each response counts toward the sample after it, a late one toward the last"
+        );
+        assert!(agents.usage(Agent::Codex).missed.is_empty());
+    }
+
+    #[test]
     fn missing_dirs_give_no_sources() {
-        let agents = Agents::new(&AgentDirs {
-            claude: Some("/nonexistent/claude".into()),
-            codex: None,
-            antigravity: Some("/nonexistent/antigravity".into()),
-            antigravity_home: Some("/nonexistent/gemini".into()),
-        });
+        let agents = Agents::new(
+            &AgentDirs {
+                claude: Some("/nonexistent/claude".into()),
+                claude_projects: Some("/nonexistent/claude/projects".into()),
+                codex: None,
+                antigravity: Some("/nonexistent/antigravity".into()),
+                antigravity_home: Some("/nonexistent/gemini".into()),
+            },
+            None,
+        );
         assert!(agents.sources().is_empty());
-        assert!(Agents::new(&AgentDirs::default()).sources().is_empty());
+        assert!(
+            Agents::new(&AgentDirs::default(), None)
+                .sources()
+                .is_empty()
+        );
     }
 }
