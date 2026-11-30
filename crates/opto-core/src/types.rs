@@ -119,6 +119,12 @@ pub struct ProcUsage {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcMemory {
+    pub name: String,
+    pub rss_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
     pub clk_tck: i64,
     pub ncpus: i64,

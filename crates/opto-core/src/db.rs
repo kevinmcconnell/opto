@@ -89,8 +89,13 @@ pub fn attach_live(conn: &Connection, path: Option<&Path>) -> rusqlite::Result<(
 /// a temp view over both databases, so unqualified queries see every sample,
 /// including rows staged on their way from live into main that main does
 /// not hold yet.
-pub fn attach_live_views(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
+pub fn attach_live_views(conn: &Connection, path: &Path) -> rusqlite::Result<bool> {
     conn.execute("ATTACH DATABASE ?1 AS live", [path.to_string_lossy()])?;
+    let version: i64 = conn.query_row("PRAGMA live.user_version", [], |r| r.get(0))?;
+    if version != schema::VERSION {
+        conn.execute_batch("DETACH DATABASE live")?;
+        return Ok(false);
+    }
     for (table, columns) in LIVE_TABLES {
         conn.execute_batch(&format!(
             "CREATE TEMP VIEW {table} AS
@@ -101,7 +106,7 @@ pub fn attach_live_views(conn: &Connection, path: &Path) -> rusqlite::Result<()>
                                 FROM main.meta WHERE key = '{FLUSHED_BATCH_META}')"
         ))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub fn open_ro(path: &Path) -> rusqlite::Result<Connection> {

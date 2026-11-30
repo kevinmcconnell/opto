@@ -65,6 +65,9 @@ SELECT (ts / 300) * 300, sensor_id, sum(value), max(value), count(*)
 FROM sensor_samples
 GROUP BY 1, 2;
 "#,
+    r#"
+ALTER TABLE proc_minutes ADD COLUMN rss_max INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// The sample tables again, for the live database: the same columns and keys,
@@ -107,6 +110,7 @@ CREATE TABLE IF NOT EXISTS live.proc_minutes (
   ts         INTEGER NOT NULL,
   name_id    INTEGER NOT NULL,
   cpu_ticks  INTEGER NOT NULL,
+  rss_max    INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (ts, name_id)
 ) STRICT, WITHOUT ROWID;
 "#;
@@ -121,7 +125,7 @@ pub const LIVE_TABLES: [(&str, &str); 4] = [
     ),
     ("sensor_samples", "ts, sensor_id, value"),
     ("sensor_rollups", "ts, sensor_id, total, peak, samples"),
-    ("proc_minutes", "ts, name_id, cpu_ticks"),
+    ("proc_minutes", "ts, name_id, cpu_ticks, rss_max"),
 ];
 
 /// The `meta` key holding the number of the last staged batch merged into
@@ -136,12 +140,24 @@ pub const VERSION: i64 = MIGRATIONS.len() as i64;
 /// each a `staged_` table that holds rows on their way into main, tagged
 /// with the batch they were staged in.
 pub fn create_live(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.query_row("PRAGMA live.user_version", [], |r| r.get(0))?;
+    if version != VERSION {
+        for (table, _) in LIVE_TABLES {
+            conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS live.{table};
+                 DROP TABLE IF EXISTS live.staged_{table};"
+            ))?;
+        }
+    }
     conn.execute_batch(LIVE_TABLE_DDL)?;
     for (table, _) in LIVE_TABLES {
         conn.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS live.staged_{table} AS
                SELECT *, CAST(0 AS INTEGER) AS batch FROM live.{table} WHERE 0"
         ))?;
+    }
+    if version != VERSION {
+        conn.pragma_update(Some("live"), "user_version", VERSION)?;
     }
     Ok(())
 }
@@ -194,5 +210,66 @@ mod tests {
             .unwrap();
         assert_eq!(rollups, [(0, 30.0, 30.0, 1), (300, 100.0, 60.0, 2)]);
         assert_eq!(SENSOR_ROLLUP_SECS, 300);
+    }
+
+    #[test]
+    fn proc_rss_migration_defaults_existing_rows_to_zero() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.execute_batch(
+            "INSERT INTO proc_names VALUES (1, 'cargo');
+             INSERT INTO proc_minutes VALUES (60, 1, 300);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let row: (i64, i64) = conn
+            .query_row(
+                "SELECT cpu_ticks, rss_max FROM proc_minutes WHERE ts = 60 AND name_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (300, 0));
+    }
+
+    #[test]
+    fn create_live_recreates_outdated_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "ATTACH DATABASE ':memory:' AS live;
+             CREATE TABLE live.proc_minutes (
+               ts INTEGER NOT NULL,
+               name_id INTEGER NOT NULL,
+               cpu_ticks INTEGER NOT NULL,
+               PRIMARY KEY (ts, name_id)
+             ) STRICT, WITHOUT ROWID;
+             CREATE TABLE live.staged_proc_minutes AS
+               SELECT *, CAST(0 AS INTEGER) AS batch FROM live.proc_minutes WHERE 0;",
+        )
+        .unwrap();
+
+        create_live(&conn).unwrap();
+
+        conn.execute("INSERT INTO live.proc_minutes VALUES (60, 1, 10, 4096)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO live.staged_proc_minutes VALUES (60, 1, 10, 4096, 1)",
+            [],
+        )
+        .unwrap();
+        let live_version: i64 = conn
+            .query_row("PRAGMA live.user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live_version, VERSION);
+
+        create_live(&conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM live.proc_minutes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

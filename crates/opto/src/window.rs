@@ -15,7 +15,7 @@ use crate::chart::{AxisGroup, Point, Series, Style, YRange};
 use crate::config::Config;
 use crate::machine::{self, MachinePicker};
 use crate::palette::{CYCLE, ColorRole, Hue};
-use crate::procs::ProcPanel;
+use crate::procs::{ProcPanel, SortBy};
 use crate::range::{Range, RangePicker};
 use crate::worker::{self, Request, Worker};
 use opto_core::snapshot::{Query, Snapshot};
@@ -189,6 +189,14 @@ pub fn build(
             .icon_name("io.github.kevinmcconnell.Opto")
             .child(&try_again)
             .build();
+        let weak = this.clone();
+        let procs = ProcPanel::new(move |_| {
+            if let Some(v) = weak.upgrade()
+                && let Some(snap) = v.last.borrow().as_ref()
+            {
+                v.render_procs(snap);
+            }
+        });
         Viewer {
             window: window.clone(),
             stack: gtk::Stack::new(),
@@ -200,7 +208,7 @@ pub fn build(
             cards,
             temp_menu: SensorMenu::new(SensorKind::Temp),
             fan_menu: SensorMenu::new(SensorKind::Fan),
-            procs: ProcPanel::new(),
+            procs,
             range: Cell::new(Range::Preset(preset_secs)),
             machine: RefCell::new(None),
             connected: Cell::new(false),
@@ -710,8 +718,20 @@ impl Viewer {
         for menu in [&self.temp_menu, &self.fan_menu] {
             self.update_sensor_menu(menu, &snap.sensors);
         }
-        let (lo, hi) = query::proc_span(snap.from, snap.to);
-        self.procs.set(&snap.procs, &snap.meta, hi - lo);
+        self.render_procs(snap);
+    }
+
+    fn render_procs(&self, snap: &Snapshot) {
+        match self.procs.sort() {
+            SortBy::Cpu => {
+                let (lo, hi) = query::proc_span(snap.from, snap.to);
+                self.procs.set_cpu(&snap.procs, &snap.meta, hi - lo);
+            }
+            SortBy::Memory => {
+                let mem_total = snap.sys.iter().filter_map(|p| p.mem_total).reduce(f64::max);
+                self.procs.set_memory(&snap.mem_procs, mem_total);
+            }
+        }
     }
 
     fn update_sensor_menu(&self, menu: &SensorMenu, sensors: &[Sensor]) {

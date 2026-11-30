@@ -59,7 +59,12 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     let clk_tck = sys::clk_tck();
     let mut writer = Writer::new(db::open_rw(&args.db)?, db::live_path(&args.db).as_deref())?;
     writer.write_meta(clk_tck, sys::ncpus(&args.root), &hostname(&args.root))?;
-    let mut sampler = Sampler::new(&args.root, clk_tck, Agents::new(&AgentDirs::from_env()));
+    let mut sampler = Sampler::new(
+        &args.root,
+        clk_tck,
+        sys::page_size(),
+        Agents::new(&AgentDirs::from_env()),
+    );
     writer.register_sensors(&sampler.discovery.sensors)?;
 
     let interval = args.interval as i64;
@@ -153,7 +158,12 @@ fn serve(args: &Args) -> Result<(), Box<dyn Error>> {
 
 fn once(args: &Args) -> Result<(), Box<dyn Error>> {
     let clk_tck = sys::clk_tck();
-    let mut sampler = Sampler::new(&args.root, clk_tck, Agents::new(&AgentDirs::from_env()));
+    let mut sampler = Sampler::new(
+        &args.root,
+        clk_tck,
+        sys::page_size(),
+        Agents::new(&AgentDirs::from_env()),
+    );
     let start = sys::boottime_ms();
     sampler.take(sys::wall_secs(), 0)?;
     print_sample(&sampler, clk_tck);
@@ -202,12 +212,13 @@ fn print_sample(sampler: &Sampler, clk_tck: u64) {
         );
     }
     let mut procs: Vec<_> = sampler.procs.nonzero().collect();
-    procs.sort_by_key(|p| std::cmp::Reverse(p.1));
-    for (name, ticks) in procs.iter().take(10) {
+    procs.sort_by_key(|p| std::cmp::Reverse((p.1.ticks, p.1.rss_bytes)));
+    for (name, proc) in procs.iter().take(10) {
         println!(
-            "  {:<20} {:.2} cpu-s",
+            "  {:<20} {:>6.2} cpu-s  {}",
             String::from_utf8_lossy(name),
-            *ticks as f64 / clk_tck as f64
+            proc.ticks as f64 / clk_tck as f64,
+            human_bytes(proc.rss_bytes as f64)
         );
     }
 }

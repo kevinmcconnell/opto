@@ -5,7 +5,7 @@ use opto_core::{SensorKind, db};
 use rusqlite::Connection;
 
 use crate::discover::{Reading, SensorSource};
-use crate::sampler::Sample;
+use crate::sampler::{ProcSample, Sample};
 use crate::sys;
 use crate::writer::Writer;
 
@@ -62,18 +62,19 @@ fn activity(local_hour: f64) -> f64 {
     }
 }
 
-const PROCS: &[(&str, f64)] = &[
-    ("firefox", 0.22),
-    ("Web Content", 0.18),
-    ("chromium", 0.12),
-    ("Hyprland", 0.10),
-    ("alacritty", 0.05),
-    ("nvim", 0.04),
-    ("pipewire", 0.03),
-    ("Xwayland", 0.02),
-    ("kworker/u64:2", 0.03),
-    ("systemd-journal", 0.01),
-    ("waybar", 0.02),
+const PROCS: &[(&str, f64, f64)] = &[
+    ("firefox", 0.22, 1800.0 * MIB),
+    ("Web Content", 0.18, 3400.0 * MIB),
+    ("chromium", 0.12, 2600.0 * MIB),
+    ("Hyprland", 0.10, 320.0 * MIB),
+    ("alacritty", 0.05, 190.0 * MIB),
+    ("nvim", 0.04, 240.0 * MIB),
+    ("pipewire", 0.03, 48.0 * MIB),
+    ("Xwayland", 0.02, 85.0 * MIB),
+    ("kworker", 0.03, 0.0),
+    ("systemd-journal", 0.01, 140.0 * MIB),
+    ("waybar", 0.02, 64.0 * MIB),
+    ("mysqld", 0.01, 1200.0 * MIB),
 ];
 
 /// A coding agent that works in sessions of a few turns, each turn a burst of tokens that
@@ -161,7 +162,7 @@ pub fn seed(path: &Path, root: &Path, days: u64, interval: i64) -> Result<(), Bo
         mem_total: (64.0 * GIB) as i64,
         ..Default::default()
     };
-    let mut procs: Vec<(&[u8], u64)> = Vec::with_capacity(PROCS.len() + 2);
+    let mut procs: Vec<(&[u8], ProcSample)> = Vec::with_capacity(PROCS.len() + 2);
 
     let mut ts = start;
     while ts <= end {
@@ -285,25 +286,47 @@ pub fn seed(path: &Path, root: &Path, days: u64, interval: i64) -> Result<(), Bo
         }
 
         procs.clear();
+        let mem_scale = (0.7 + 0.4 * act).clamp(0.6, 1.15);
+        for &(name, weight, rss) in PROCS {
+            let ticks = if after_gap {
+                0
+            } else {
+                let total = cpu / 100.0 * ncpus as f64 * CLK_TCK as f64 * secs;
+                let desktop = if compiling { total * 0.15 } else { total };
+                (desktop * weight * rng.range(0.6, 1.4)) as u64
+            };
+            let rss_bytes = (rss * mem_scale * rng.range(0.92, 1.08)) as u64;
+            if ticks > 0 || rss_bytes > 0 {
+                procs.push((name.as_bytes(), ProcSample { ticks, rss_bytes }));
+            }
+        }
         if !after_gap {
             let total = cpu / 100.0 * ncpus as f64 * CLK_TCK as f64 * secs;
-            let (desktop, build) = if compiling {
-                (total * 0.15, total * 0.85)
-            } else {
-                (total, 0.0)
-            };
-            for &(name, weight) in PROCS {
-                let ticks = (desktop * weight * rng.range(0.6, 1.4)) as u64;
-                if ticks > 0 {
-                    procs.push((name.as_bytes(), ticks));
-                }
-            }
+            let build = if compiling { total * 0.85 } else { 0.0 };
             if compiling {
-                procs.push((b"rustc", (build * 0.95) as u64));
-                procs.push((b"cargo", (build * 0.05) as u64));
+                procs.push((
+                    b"rustc",
+                    ProcSample {
+                        ticks: (build * 0.95) as u64,
+                        rss_bytes: (rng.range(4.0, 9.0) * GIB) as u64,
+                    },
+                ));
+                procs.push((
+                    b"cargo",
+                    ProcSample {
+                        ticks: (build * 0.05) as u64,
+                        rss_bytes: (rng.range(350.0, 700.0) * MIB) as u64,
+                    },
+                ));
             }
             if rng.chance(0.02) {
-                procs.push((b"opto-collect", 1));
+                procs.push((
+                    b"opto-collect",
+                    ProcSample {
+                        ticks: 1,
+                        rss_bytes: (8.0 * MIB) as u64,
+                    },
+                ));
             }
         }
         writer.write(&sample, procs.iter().copied())?;

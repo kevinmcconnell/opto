@@ -7,7 +7,7 @@ use opto_core::schema::{FLUSHED_BATCH_META, LIVE_TABLES, SENSOR_ROLLUP_SECS};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::discover::SensorSource;
-use crate::sampler::Sample;
+use crate::sampler::{ProcSample, Sample};
 
 /// Samples go into the `live` database first, and `flush` moves finished
 /// rows into the main one in bulk. With a live file on tmpfs, that keeps the
@@ -72,7 +72,7 @@ impl Writer {
     pub fn write<'a>(
         &mut self,
         s: &Sample,
-        procs: impl Iterator<Item = (&'a [u8], u64)>,
+        procs: impl Iterator<Item = (&'a [u8], ProcSample)>,
     ) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
         let result = write_sample(&tx, &self.sensor_ids, &mut self.name_ids, s, procs)
@@ -134,9 +134,11 @@ impl Writer {
                  peak = max(peak, excluded.peak),
                  samples = samples + excluded.samples;
              INSERT INTO main.proc_minutes
-               SELECT ts, name_id, cpu_ticks FROM live.staged_proc_minutes
+               SELECT ts, name_id, cpu_ticks, rss_max FROM live.staged_proc_minutes
                WHERE name_id IN (SELECT id FROM main.proc_names)
-               ON CONFLICT (ts, name_id) DO UPDATE SET cpu_ticks = cpu_ticks + excluded.cpu_ticks;
+               ON CONFLICT (ts, name_id) DO UPDATE SET
+                 cpu_ticks = cpu_ticks + excluded.cpu_ticks,
+                 rss_max = max(rss_max, excluded.rss_max);
              DELETE FROM live.staged_sys_samples;
              DELETE FROM live.staged_sensor_samples;
              DELETE FROM live.staged_sensor_rollups;
@@ -157,7 +159,7 @@ fn write_sample<'a>(
     sensor_ids: &[i64],
     name_ids: &mut HashMap<Box<[u8]>, i64>,
     s: &Sample,
-    procs: impl Iterator<Item = (&'a [u8], u64)>,
+    procs: impl Iterator<Item = (&'a [u8], ProcSample)>,
 ) -> rusqlite::Result<()> {
     let inserted = tx
         .prepare_cached(
@@ -207,10 +209,12 @@ fn write_sample<'a>(
 
     let minute = s.ts.div_euclid(60) * 60;
     let mut proc_stmt = tx.prepare_cached(
-        "INSERT INTO live.proc_minutes (ts, name_id, cpu_ticks) VALUES (?1, ?2, ?3)
-         ON CONFLICT (ts, name_id) DO UPDATE SET cpu_ticks = cpu_ticks + excluded.cpu_ticks",
+        "INSERT INTO live.proc_minutes (ts, name_id, cpu_ticks, rss_max) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (ts, name_id) DO UPDATE SET
+           cpu_ticks = cpu_ticks + excluded.cpu_ticks,
+           rss_max = max(rss_max, excluded.rss_max)",
     )?;
-    for (name, ticks) in procs {
+    for (name, proc) in procs {
         let id = match name_ids.get(name) {
             Some(&id) => id,
             None => {
@@ -219,7 +223,7 @@ fn write_sample<'a>(
                 id
             }
         };
-        proc_stmt.execute((minute, id, ticks as i64))?;
+        proc_stmt.execute((minute, id, proc.ticks as i64, proc.rss_bytes as i64))?;
     }
     Ok(())
 }
@@ -292,6 +296,10 @@ mod tests {
         path
     }
 
+    fn proc(ticks: u64, rss_bytes: u64) -> ProcSample {
+        ProcSample { ticks, rss_bytes }
+    }
+
     #[test]
     fn writes_samples_and_accumulates_minute_buckets() {
         let mut w = writer();
@@ -302,18 +310,27 @@ mod tests {
 
         w.write(
             &sample(120, 40.0),
-            [(&b"rustc"[..], 50), (&b"sh"[..], 1)].into_iter(),
+            [(&b"rustc"[..], proc(50, 2000)), (&b"sh"[..], proc(1, 500))].into_iter(),
         )
         .unwrap();
-        w.write(&sample(125, 40.0), [(&b"rustc"[..], 25)].into_iter())
-            .unwrap();
-        w.write(&sample(180, 40.0), [(&b"rustc"[..], 5)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(125, 40.0),
+            [(&b"rustc"[..], proc(25, 4000))].into_iter(),
+        )
+        .unwrap();
+        w.write(
+            &sample(180, 40.0),
+            [(&b"rustc"[..], proc(5, 1000))].into_iter(),
+        )
+        .unwrap();
         w.flush(i64::MAX).unwrap();
 
         let top = query::top_procs(w.conn(), 120, 120, 10).unwrap();
         assert_eq!(top[0].name, "rustc");
         assert_eq!(top[0].ticks, 75);
+        let top_mem = query::top_mem_procs(w.conn(), 120, 120, 10).unwrap();
+        assert_eq!(top_mem[0].name, "rustc");
+        assert_eq!(top_mem[0].rss_bytes, 4000);
         let raw = query::sensor_series(w.conn(), 0, 1000, 5).unwrap();
         assert_eq!(raw.points.len(), 3);
         let rolled = query::sensor_series(w.conn(), 0, 1000, SENSOR_ROLLUP_SECS).unwrap();
@@ -322,7 +339,7 @@ mod tests {
         assert_eq!(rolled.stats, raw.stats);
 
         w.trim(150).unwrap();
-        w.write(&sample(185, 40.0), [(&b"sh"[..], 3)].into_iter())
+        w.write(&sample(185, 40.0), [(&b"sh"[..], proc(3, 500))].into_iter())
             .unwrap();
         w.flush(i64::MAX).unwrap();
         let top = query::top_procs(w.conn(), 0, 1000, 10).unwrap();
@@ -337,12 +354,18 @@ mod tests {
             dt_ms: 5000,
             ..Default::default()
         };
-        w.write(&s, [(&b"rustc"[..], 50)].into_iter()).unwrap();
-        w.write(&s, [(&b"rustc"[..], 50)].into_iter()).unwrap();
+        w.write(&s, [(&b"rustc"[..], proc(50, 1000))].into_iter())
+            .unwrap();
+        w.write(&s, [(&b"rustc"[..], proc(50, 9000))].into_iter())
+            .unwrap();
         w.flush(i64::MAX).unwrap();
         assert_eq!(
             query::top_procs(w.conn(), 0, 1000, 10).unwrap()[0].ticks,
             50
+        );
+        assert_eq!(
+            query::top_mem_procs(w.conn(), 0, 1000, 10).unwrap()[0].rss_bytes,
+            1000
         );
     }
 
@@ -350,11 +373,17 @@ mod tests {
     fn a_timestamp_already_in_main_is_not_counted_again() {
         let mut w = writer();
         w.register_sensors(&[sensor("k10temp", "Tctl")]).unwrap();
-        w.write(&sample(120, 40.0), [(&b"rustc"[..], 50)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(120, 40.0),
+            [(&b"rustc"[..], proc(50, 1000))].into_iter(),
+        )
+        .unwrap();
         w.flush(i64::MAX).unwrap();
-        w.write(&sample(120, 90.0), [(&b"rustc"[..], 50)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(120, 90.0),
+            [(&b"rustc"[..], proc(50, 9000))].into_iter(),
+        )
+        .unwrap();
         w.flush(i64::MAX).unwrap();
 
         assert_eq!(rollups(w.conn()), [(0, 40.0, 40.0, 1)]);
@@ -367,8 +396,11 @@ mod tests {
     #[test]
     fn a_timestamp_already_staged_is_not_counted_again() {
         let mut w = writer();
-        w.write(&sample(120, 40.0), [(&b"rustc"[..], 50)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(120, 40.0),
+            [(&b"rustc"[..], proc(50, 1000))].into_iter(),
+        )
+        .unwrap();
         w.conn()
             .execute_batch(
                 "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.sys_samples
@@ -376,8 +408,11 @@ mod tests {
             )
             .unwrap();
         assert!(w.flush(i64::MAX).is_err());
-        w.write(&sample(120, 90.0), [(&b"rustc"[..], 50)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(120, 90.0),
+            [(&b"rustc"[..], proc(50, 9000))].into_iter(),
+        )
+        .unwrap();
         w.conn().execute_batch("DROP TRIGGER refuse").unwrap();
         w.flush(i64::MAX).unwrap();
         assert_eq!(
@@ -390,8 +425,11 @@ mod tests {
     fn a_failed_merge_is_retried_by_the_next_flush() {
         let mut w = writer();
         w.register_sensors(&[sensor("k10temp", "Tctl")]).unwrap();
-        w.write(&sample(120, 40.0), [(&b"rustc"[..], 50)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(120, 40.0),
+            [(&b"rustc"[..], proc(50, 1000))].into_iter(),
+        )
+        .unwrap();
         w.conn()
             .execute_batch(
                 "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.sys_samples
@@ -404,8 +442,11 @@ mod tests {
         assert_eq!(count(w.conn(), "main.sys_samples"), 0);
 
         w.conn().execute_batch("DROP TRIGGER refuse").unwrap();
-        w.write(&sample(125, 60.0), [(&b"rustc"[..], 25)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(125, 60.0),
+            [(&b"rustc"[..], proc(25, 3000))].into_iter(),
+        )
+        .unwrap();
         w.flush(i64::MAX).unwrap();
         assert_eq!(count(w.conn(), "main.sys_samples"), 2);
         assert_eq!(count(w.conn(), "live.staged_sys_samples"), 0);
@@ -413,6 +454,10 @@ mod tests {
         assert_eq!(
             query::top_procs(w.conn(), 120, 120, 10).unwrap()[0].ticks,
             75
+        );
+        assert_eq!(
+            query::top_mem_procs(w.conn(), 120, 120, 10).unwrap()[0].rss_bytes,
+            3000
         );
     }
 
@@ -422,8 +467,11 @@ mod tests {
         let live = temp_path("staged-live");
         {
             let mut w = Writer::new(db::open_rw(&main).unwrap(), Some(&live)).unwrap();
-            w.write(&sample(120, 40.0), [(&b"rustc"[..], 50)].into_iter())
-                .unwrap();
+            w.write(
+                &sample(120, 40.0),
+                [(&b"rustc"[..], proc(50, 2048))].into_iter(),
+            )
+            .unwrap();
             w.conn()
                 .execute_batch(
                     "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.sys_samples
@@ -441,6 +489,10 @@ mod tests {
             query::top_procs(w.conn(), 120, 120, 10).unwrap()[0].ticks,
             50
         );
+        assert_eq!(
+            query::top_mem_procs(w.conn(), 120, 120, 10).unwrap()[0].rss_bytes,
+            2048
+        );
         for path in [main, live] {
             let _ = std::fs::remove_file(&path);
         }
@@ -449,8 +501,11 @@ mod tests {
     #[test]
     fn a_batch_already_merged_before_a_crash_is_not_merged_again() {
         let mut w = writer();
-        w.write(&sample(120, 40.0), [(&b"rustc"[..], 50)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(120, 40.0),
+            [(&b"rustc"[..], proc(50, 1000))].into_iter(),
+        )
+        .unwrap();
         w.flush(i64::MAX).unwrap();
         let merged: i64 = db::get_meta(w.conn(), FLUSHED_BATCH_META)
             .unwrap()
@@ -459,7 +514,7 @@ mod tests {
             .unwrap();
         w.conn()
             .execute(
-                "INSERT INTO live.staged_proc_minutes VALUES (120, 1, 50, ?1)",
+                "INSERT INTO live.staged_proc_minutes VALUES (120, 1, 50, 1000, ?1)",
                 [merged],
             )
             .unwrap();
@@ -477,10 +532,16 @@ mod tests {
     fn flush_moves_only_rows_before_the_boundary() {
         let mut w = writer();
         w.register_sensors(&[sensor("k10temp", "Tctl")]).unwrap();
-        w.write(&sample(295, 40.0), [(&b"rustc"[..], 5)].into_iter())
-            .unwrap();
-        w.write(&sample(305, 50.0), [(&b"rustc"[..], 5)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(295, 40.0),
+            [(&b"rustc"[..], proc(5, 1000))].into_iter(),
+        )
+        .unwrap();
+        w.write(
+            &sample(305, 50.0),
+            [(&b"rustc"[..], proc(5, 2000))].into_iter(),
+        )
+        .unwrap();
         assert_eq!(count(w.conn(), "main.sys_samples"), 0);
 
         w.flush(300).unwrap();
@@ -504,13 +565,19 @@ mod tests {
         let mut whole = writer();
         for w in [&mut split, &mut whole] {
             w.register_sensors(&[sensor("k10temp", "Tctl")]).unwrap();
-            w.write(&sample(120, 40.0), [(&b"rustc"[..], 50)].into_iter())
-                .unwrap();
+            w.write(
+                &sample(120, 40.0),
+                [(&b"rustc"[..], proc(50, 4096))].into_iter(),
+            )
+            .unwrap();
         }
         split.flush(i64::MAX).unwrap();
         for w in [&mut split, &mut whole] {
-            w.write(&sample(125, 60.0), [(&b"rustc"[..], 25)].into_iter())
-                .unwrap();
+            w.write(
+                &sample(125, 60.0),
+                [(&b"rustc"[..], proc(25, 8192))].into_iter(),
+            )
+            .unwrap();
             w.flush(i64::MAX).unwrap();
         }
 
@@ -519,16 +586,31 @@ mod tests {
         let top = query::top_procs(split.conn(), 120, 120, 10).unwrap();
         assert_eq!((top[0].name.as_str(), top[0].ticks), ("rustc", 75));
         assert_eq!(top, query::top_procs(whole.conn(), 120, 120, 10).unwrap());
+        let top_mem = query::top_mem_procs(split.conn(), 120, 120, 10).unwrap();
+        assert_eq!(
+            (top_mem[0].name.as_str(), top_mem[0].rss_bytes),
+            ("rustc", 8192)
+        );
+        assert_eq!(
+            top_mem,
+            query::top_mem_procs(whole.conn(), 120, 120, 10).unwrap()
+        );
     }
 
     #[test]
     fn trim_keeps_names_still_used_in_live() {
         let mut w = writer();
-        w.write(&sample(120, 40.0), [(&b"old"[..], 5)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(120, 40.0),
+            [(&b"old"[..], proc(5, 1000))].into_iter(),
+        )
+        .unwrap();
         w.flush(i64::MAX).unwrap();
-        w.write(&sample(4000, 40.0), [(&b"new"[..], 5)].into_iter())
-            .unwrap();
+        w.write(
+            &sample(4000, 40.0),
+            [(&b"new"[..], proc(5, 1000))].into_iter(),
+        )
+        .unwrap();
 
         w.trim(3000).unwrap();
 
@@ -552,7 +634,10 @@ mod tests {
     fn flush_drops_minutes_whose_name_is_gone() {
         let mut w = writer();
         w.conn()
-            .execute("INSERT INTO live.proc_minutes VALUES (60, 999, 5)", [])
+            .execute(
+                "INSERT INTO live.proc_minutes VALUES (60, 999, 5, 4096)",
+                [],
+            )
             .unwrap();
         w.flush(i64::MAX).unwrap();
         assert_eq!(count(w.conn(), "main.proc_minutes"), 0);
@@ -567,8 +652,11 @@ mod tests {
             let mut w = Writer::new(db::open_rw(&main).unwrap(), Some(&live)).unwrap();
             assert!(w.buffered());
             w.register_sensors(&[sensor("k10temp", "Tctl")]).unwrap();
-            w.write(&sample(120, 40.0), [(&b"rustc"[..], 50)].into_iter())
-                .unwrap();
+            w.write(
+                &sample(120, 40.0),
+                [(&b"rustc"[..], proc(50, 4096))].into_iter(),
+            )
+            .unwrap();
         }
         let mut w = Writer::new(db::open_rw(&main).unwrap(), Some(&live)).unwrap();
         assert_eq!(
@@ -582,6 +670,10 @@ mod tests {
         assert_eq!(
             query::top_procs(w.conn(), 120, 120, 10).unwrap()[0].ticks,
             50
+        );
+        assert_eq!(
+            query::top_mem_procs(w.conn(), 120, 120, 10).unwrap()[0].rss_bytes,
+            4096
         );
         for path in [main, live] {
             let _ = std::fs::remove_file(&path);

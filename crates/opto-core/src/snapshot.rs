@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::{Meta, ProcUsage, Sensor, SensorPoint, Stats, SysPoint, SysStats, db, query, schema};
+use crate::{
+    Meta, ProcMemory, ProcUsage, Sensor, SensorPoint, Stats, SysPoint, SysStats, db, query, schema,
+};
 
 const START_HINT: &str =
     "Start the collector with\n<tt>systemctl --user enable --now opto-collect</tt>";
@@ -35,6 +37,7 @@ pub struct Snapshot {
     pub sys_stats: SysStats,
     pub sensor_stats: HashMap<i64, Stats>,
     pub procs: Vec<ProcUsage>,
+    pub mem_procs: Vec<ProcMemory>,
     pub meta: Meta,
     pub oldest: Option<i64>,
 }
@@ -117,8 +120,8 @@ impl Reader {
             if let Some(live) = self.live.as_deref()
                 && live.exists()
             {
-                db::attach_live_views(conn, live).map_err(Problem::unreadable)?;
-                self.live_attached = true;
+                self.live_attached =
+                    db::attach_live_views(conn, live).map_err(Problem::unreadable)?;
             }
         }
         read_snapshot(conn, q).map_err(Problem::unreadable)
@@ -170,6 +173,7 @@ fn read_parts(conn: &Connection, q: &Query) -> rusqlite::Result<Snapshot> {
         sys_stats: query::sys_stats(conn, q.from, q.to)?,
         sensor_stats: sensor_data.stats,
         procs: query::top_procs(conn, q.from, q.to, q.top_n)?,
+        mem_procs: query::top_mem_procs(conn, q.from, q.to, q.top_n)?,
         meta: query::meta(conn)?,
         oldest: query::oldest_sample(conn)?,
     })
@@ -221,7 +225,7 @@ mod tests {
              INSERT INTO sensor_samples VALUES (1000, 1, 55.0);
              INSERT INTO sensor_rollups VALUES (900, 1, 55.0, 55.0, 1);
              INSERT INTO proc_names (id, name) VALUES (1, 'cargo');
-             INSERT INTO proc_minutes VALUES (960, 1, 300);
+             INSERT INTO proc_minutes VALUES (960, 1, 300, 1024);
              INSERT INTO meta VALUES ('hostname', 'workstation');",
         )
         .unwrap();
@@ -240,8 +244,9 @@ mod tests {
              INSERT INTO {schema}.sensor_rollups VALUES (900, 1, 65.0, 65.0, 1)
                ON CONFLICT DO UPDATE SET total = total + excluded.total,
                  peak = max(peak, excluded.peak), samples = samples + excluded.samples;
-             INSERT INTO {schema}.proc_minutes VALUES (960, 1, 200), (1020, 1, 100)
-               ON CONFLICT DO UPDATE SET cpu_ticks = cpu_ticks + excluded.cpu_ticks;"
+             INSERT INTO {schema}.proc_minutes VALUES (960, 1, 200, 4096), (1020, 1, 100, 2048)
+               ON CONFLICT DO UPDATE SET cpu_ticks = cpu_ticks + excluded.cpu_ticks,
+                 rss_max = max(rss_max, excluded.rss_max);"
         ))
         .unwrap();
     }
@@ -300,6 +305,7 @@ mod tests {
             .snapshot(&QUERY)
             .unwrap();
         assert_eq!(expected.procs[0].ticks, 600);
+        assert_eq!(expected.mem_procs[0].rss_bytes, 4096);
         assert_eq!(expected.sys_stats.cpu_busy.unwrap().avg, 50.0);
 
         let main = seeded_db("split-main");
@@ -307,6 +313,7 @@ mod tests {
         let mut reader = Reader::new(main.clone());
         let before = reader.snapshot(&QUERY).unwrap();
         assert_eq!(before.procs[0].ticks, 300);
+        assert_eq!(before.mem_procs[0].rss_bytes, 1024);
 
         let conn = db::open_rw(&main).unwrap();
         db::attach_live(&conn, Some(&live)).unwrap();
@@ -328,12 +335,14 @@ mod tests {
         // has not merged yet shows
         conn.execute_batch(
             "DELETE FROM live.proc_minutes;
-             INSERT INTO live.staged_proc_minutes VALUES (960, 1, 200, 1), (1020, 1, 100, 1);
-             INSERT INTO live.staged_proc_minutes VALUES (1020, 1, 500, 2);",
+             INSERT INTO live.staged_proc_minutes VALUES (960, 1, 200, 8192, 1), (1020, 1, 100, 2048, 1);
+             INSERT INTO live.staged_proc_minutes VALUES (1020, 1, 500, 6144, 2);",
         )
         .unwrap();
         db::set_meta(&conn, schema::FLUSHED_BATCH_META, "1").unwrap();
-        assert_eq!(reader.snapshot(&QUERY).unwrap().procs[0].ticks, 800);
+        let staged = reader.snapshot(&QUERY).unwrap();
+        assert_eq!(staged.procs[0].ticks, 800);
+        assert_eq!(staged.mem_procs[0].rss_bytes, 6144);
         for path in [all_in_main, main, live] {
             let _ = std::fs::remove_file(&path);
         }
