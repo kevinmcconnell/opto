@@ -126,22 +126,35 @@ pub fn process_name(comm: &[u8]) -> &[u8] {
     }
 }
 
+const TOP_MEM_PROCS: usize = 20;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcSample {
+    pub ticks: u64,
+    pub rss_bytes: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct ProcTracker {
     seen: HashMap<(u32, u64), (u64, u32)>,
     generation: u32,
     prev_uptime_ticks: Option<u64>,
-    /// CPU ticks per process name for the current sample; zeroed entries are kept for reuse.
-    pub totals: HashMap<Box<[u8]>, u64>,
+    pub totals: HashMap<Box<[u8]>, ProcSample>,
+    rss_scratch: Vec<u64>,
+    rss_cutoff: u64,
 }
 
 impl ProcTracker {
     pub fn begin(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.totals.values_mut().for_each(|v| *v = 0);
+        self.totals.values_mut().for_each(|v| {
+            v.ticks = 0;
+            v.rss_bytes = 0;
+        });
+        self.rss_cutoff = 1;
     }
 
-    pub fn observe(&mut self, pid: u32, stat: &PidStat) {
+    pub fn observe(&mut self, pid: u32, stat: &PidStat, page_size: u64) {
         let generation = self.generation;
         let delta = match self.seen.get_mut(&(pid, stat.starttime)) {
             Some(entry) => {
@@ -158,14 +171,24 @@ impl ProcTracker {
                 }
             }
         };
-        if delta == 0 {
+        let rss_bytes = stat.rss_pages.saturating_mul(page_size);
+        if delta == 0 && rss_bytes == 0 {
             return;
         }
         let name = process_name(stat.comm);
         match self.totals.get_mut(name) {
-            Some(v) => *v += delta,
+            Some(v) => {
+                v.ticks += delta;
+                v.rss_bytes = v.rss_bytes.saturating_add(rss_bytes);
+            }
             None => {
-                self.totals.insert(name.into(), delta);
+                self.totals.insert(
+                    name.into(),
+                    ProcSample {
+                        ticks: delta,
+                        rss_bytes,
+                    },
+                );
             }
         }
     }
@@ -174,6 +197,17 @@ impl ProcTracker {
         let generation = self.generation;
         self.seen.retain(|_, v| v.1 == generation);
         self.prev_uptime_ticks = Some(uptime_ticks_at_begin);
+        self.rss_scratch.clear();
+        self.rss_scratch
+            .extend(self.totals.values().map(|v| v.rss_bytes).filter(|&r| r > 0));
+        self.rss_cutoff = if self.rss_scratch.len() > TOP_MEM_PROCS {
+            let (_, &mut kth, _) = self
+                .rss_scratch
+                .select_nth_unstable_by(TOP_MEM_PROCS - 1, |a, b| b.cmp(a));
+            kth.max(1)
+        } else {
+            1
+        };
     }
 
     pub fn reset(&mut self) {
@@ -181,10 +215,11 @@ impl ProcTracker {
         self.prev_uptime_ticks = None;
     }
 
-    pub fn nonzero(&self) -> impl Iterator<Item = (&[u8], u64)> {
+    pub fn nonzero(&self) -> impl Iterator<Item = (&[u8], ProcSample)> {
+        let cutoff = self.rss_cutoff;
         self.totals
             .iter()
-            .filter(|e| *e.1 > 0)
+            .filter(move |(_, v)| v.ticks > 0 || v.rss_bytes >= cutoff)
             .map(|(k, v)| (&**k, *v))
     }
 }
@@ -201,6 +236,7 @@ pub struct Sampler {
     buf: Vec<u8>,
     pid_path: String,
     clk_tck: u64,
+    page_size: u64,
     cpu_prev: Option<CpuTimes>,
     core_prev: Vec<Option<CpuTimes>>,
     core_busy: Vec<f64>,
@@ -221,7 +257,7 @@ pub fn read_into(path: &Path, buf: &mut Vec<u8>) -> io::Result<()> {
 }
 
 impl Sampler {
-    pub fn new(root: &Path, clk_tck: u64, agents: Agents) -> Self {
+    pub fn new(root: &Path, clk_tck: u64, page_size: u64, agents: Agents) -> Self {
         let proc_dir = root.join("proc");
         let mut s = Sampler {
             root: root.to_path_buf(),
@@ -235,6 +271,7 @@ impl Sampler {
             buf: Vec::with_capacity(16 * 1024),
             pid_path: String::with_capacity(64),
             clk_tck,
+            page_size,
             cpu_prev: None,
             core_prev: Vec::new(),
             core_busy: Vec::new(),
@@ -385,7 +422,7 @@ impl Sampler {
                 continue;
             }
             if let Some(stat) = parse::parse_pid_stat(&self.buf) {
-                self.procs.observe(pid as u32, &stat);
+                self.procs.observe(pid as u32, &stat, self.page_size);
             }
         }
         self.procs.finish(uptime_ticks);
@@ -398,19 +435,33 @@ mod tests {
     use super::*;
 
     fn stat(comm: &[u8], ticks: u64, starttime: u64) -> PidStat<'_> {
+        stat_rss(comm, ticks, starttime, 0)
+    }
+
+    fn stat_rss(comm: &[u8], ticks: u64, starttime: u64, rss_pages: u64) -> PidStat<'_> {
         PidStat {
             comm,
             ticks,
             starttime,
+            rss_pages,
         }
     }
 
     fn totals(t: &ProcTracker) -> Vec<(String, u64)> {
         let mut v: Vec<_> = t
             .nonzero()
-            .map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v))
+            .map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v.ticks))
             .collect();
         v.sort();
+        v
+    }
+
+    fn proc_totals(t: &ProcTracker) -> Vec<(String, ProcSample)> {
+        let mut v: Vec<_> = t
+            .nonzero()
+            .map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
 
@@ -496,14 +547,14 @@ mod tests {
     fn procs_baseline_then_deltas() {
         let mut t = ProcTracker::default();
         t.begin();
-        t.observe(1, &stat(b"firefox", 1000, 50));
-        t.observe(2, &stat(b"firefox", 500, 60));
+        t.observe(1, &stat(b"firefox", 1000, 50), 4096);
+        t.observe(2, &stat(b"firefox", 500, 60), 4096);
         t.finish(10_000);
         assert!(totals(&t).is_empty(), "first sample only records baselines");
 
         t.begin();
-        t.observe(1, &stat(b"firefox", 1100, 50));
-        t.observe(2, &stat(b"firefox", 530, 60));
+        t.observe(1, &stat(b"firefox", 1100, 50), 4096);
+        t.observe(2, &stat(b"firefox", 530, 60), 4096);
         t.finish(10_500);
         assert_eq!(totals(&t), vec![("firefox".into(), 130)]);
     }
@@ -514,8 +565,8 @@ mod tests {
         t.begin();
         t.finish(10_000);
         t.begin();
-        t.observe(7, &stat(b"rustc", 300, 10_200));
-        t.observe(8, &stat(b"old", 900, 9_000));
+        t.observe(7, &stat(b"rustc", 300, 10_200), 4096);
+        t.observe(8, &stat(b"old", 900, 9_000), 4096);
         t.finish(10_500);
         assert_eq!(totals(&t), vec![("rustc".into(), 300)]);
     }
@@ -524,16 +575,16 @@ mod tests {
     fn procs_pid_reuse_is_a_new_process() {
         let mut t = ProcTracker::default();
         t.begin();
-        t.observe(42, &stat(b"make", 5000, 100));
+        t.observe(42, &stat(b"make", 5000, 100), 4096);
         t.finish(10_000);
 
         t.begin();
-        t.observe(42, &stat(b"sh", 20, 10_100));
+        t.observe(42, &stat(b"sh", 20, 10_100), 4096);
         t.finish(10_500);
         assert_eq!(totals(&t), vec![("sh".into(), 20)]);
 
         t.begin();
-        t.observe(42, &stat(b"sh", 25, 10_100));
+        t.observe(42, &stat(b"sh", 25, 10_100), 4096);
         t.finish(11_000);
         assert_eq!(totals(&t), vec![("sh".into(), 5)]);
         assert_eq!(t.seen.len(), 1, "exited process dropped");
@@ -545,8 +596,8 @@ mod tests {
         t.begin();
         t.finish(0);
         t.begin();
-        t.observe(1, &stat(b"kworker/u129:8-blkcg_punt_bio", 3, 10));
-        t.observe(2, &stat(b"kworker/3:1H-kblockd", 4, 10));
+        t.observe(1, &stat(b"kworker/u129:8-blkcg_punt_bio", 3, 10), 4096);
+        t.observe(2, &stat(b"kworker/3:1H-kblockd", 4, 10), 4096);
         t.finish(100);
         assert_eq!(totals(&t), vec![("kworker".into(), 7)]);
     }
@@ -555,14 +606,56 @@ mod tests {
     fn procs_reset_after_gap_only_baselines() {
         let mut t = ProcTracker::default();
         t.begin();
-        t.observe(1, &stat(b"a", 100, 50));
+        t.observe(1, &stat(b"a", 100, 50), 4096);
         t.finish(10_000);
         t.reset();
         t.begin();
-        t.observe(1, &stat(b"a", 900, 50));
-        t.observe(2, &stat(b"b", 900, 20_000));
+        t.observe(1, &stat(b"a", 900, 50), 4096);
+        t.observe(2, &stat(b"b", 900, 20_000), 4096);
         t.finish(30_000);
         assert!(totals(&t).is_empty());
+    }
+
+    #[test]
+    fn procs_sum_rss_including_idle_and_first_sample() {
+        let mut t = ProcTracker::default();
+        t.begin();
+        t.observe(1, &stat_rss(b"chrome", 1000, 50, 100), 4096);
+        t.observe(2, &stat_rss(b"chrome", 500, 60, 250), 4096);
+        t.observe(3, &stat_rss(b"kworker/0:0", 10, 1, 0), 4096);
+        t.finish(10_000);
+        assert_eq!(
+            proc_totals(&t),
+            vec![(
+                "chrome".into(),
+                ProcSample {
+                    ticks: 0,
+                    rss_bytes: 350 * 4096,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn procs_keep_top_memory_plus_cpu_active() {
+        let mut t = ProcTracker::default();
+        t.begin();
+        t.finish(10_000);
+
+        t.begin();
+        for i in 1..=(TOP_MEM_PROCS as u64 + 5) {
+            let name = format!("idle-{i:02}");
+            t.observe(i as u32, &stat_rss(name.as_bytes(), 0, 100, i * 10), 4096);
+        }
+        t.observe(999, &stat_rss(b"busy-tiny", 50, 10_100, 1), 4096);
+        t.finish(10_500);
+
+        let kept = proc_totals(&t);
+        assert_eq!(kept.len(), TOP_MEM_PROCS + 1);
+        assert!(kept.iter().any(|(n, v)| n == "busy-tiny" && v.ticks == 50));
+        assert!(kept.iter().any(|(n, _)| n == "idle-25"));
+        assert!(kept.iter().any(|(n, _)| n == "idle-06"));
+        assert!(!kept.iter().any(|(n, _)| n == "idle-05"));
     }
 
     #[test]
@@ -574,9 +667,28 @@ mod tests {
             antigravity: Some(fixtures.join("agents/antigravity")),
             antigravity_home: Some(fixtures.join("agents/antigravity-home")),
         });
-        let mut s = Sampler::new(&fixtures.join("amd"), 100, agents);
+        let mut s = Sampler::new(&fixtures.join("amd"), 100, 4096, agents);
         s.take(1000, 0).unwrap();
         let first = s.sample.clone();
+        assert_eq!(
+            proc_totals(&s.procs),
+            vec![
+                (
+                    "Web Content) (x".into(),
+                    ProcSample {
+                        ticks: 0,
+                        rss_bytes: 545 * 4096,
+                    }
+                ),
+                (
+                    "cat".into(),
+                    ProcSample {
+                        ticks: 0,
+                        rss_bytes: 545 * 4096,
+                    }
+                ),
+            ]
+        );
         assert_eq!(first.cpu_busy, None);
         assert_eq!(first.net_rx, None);
         assert_eq!(first.load1, 0.20);

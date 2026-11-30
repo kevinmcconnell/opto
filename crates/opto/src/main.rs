@@ -34,7 +34,10 @@ fn main() -> glib::ExitCode {
     };
     let cli::View { db, range, machine } = view;
     let app = adw::Application::builder().application_id(APP_ID).build();
-    app.connect_startup(|_| range::load_style());
+    app.connect_startup(|_| {
+        range::load_style();
+        procs::load_style();
+    });
     app.connect_activate(move |app| {
         if let Some(window) = app.active_window() {
             window.present();

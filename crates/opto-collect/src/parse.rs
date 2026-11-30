@@ -18,6 +18,7 @@ pub struct PidStat<'a> {
     pub comm: &'a [u8],
     pub ticks: u64,
     pub starttime: u64,
+    pub rss_pages: u64,
 }
 
 pub fn fields(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -160,15 +161,17 @@ pub fn parse_pid_stat(buf: &[u8]) -> Option<PidStat<'_>> {
         return None;
     }
     let comm = &buf[open + 1..close];
-    // fields after comm start at field 3 (state); utime=14, stime=15, starttime=22
+    // fields after comm start at field 3 (state); utime=14, stime=15, starttime=22, rss=24
     let mut it = fields(&buf[close + 1..]);
     let utime = parse_u64(it.nth(11)?)?;
     let stime = parse_u64(it.next()?)?;
     let starttime = parse_u64(it.nth(6)?)?;
+    let rss_pages = parse_i64(it.nth(1)?)?.max(0) as u64;
     Some(PidStat {
         comm,
         ticks: utime + stime,
         starttime,
+        rss_pages,
     })
 }
 
@@ -281,6 +284,7 @@ mod tests {
         assert_eq!(s.comm, b"cat");
         assert_eq!(s.ticks, 7 + 3);
         assert_eq!(s.starttime, 148302);
+        assert_eq!(s.rss_pages, 545);
     }
 
     #[test]
@@ -290,6 +294,7 @@ mod tests {
         assert_eq!(s.comm, b"Web Content) (x");
         assert_eq!(s.ticks, 1500 + 250);
         assert_eq!(s.starttime, 99000);
+        assert_eq!(s.rss_pages, 545);
     }
 
     #[test]

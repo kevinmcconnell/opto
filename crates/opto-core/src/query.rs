@@ -3,7 +3,9 @@ use rusqlite::{Connection, named_params};
 use std::collections::HashMap;
 
 use crate::schema::SENSOR_ROLLUP_SECS;
-use crate::types::{Meta, ProcUsage, Sensor, SensorKind, SensorPoint, Stats, SysPoint, SysStats};
+use crate::types::{
+    Meta, ProcMemory, ProcUsage, Sensor, SensorKind, SensorPoint, Stats, SysPoint, SysStats,
+};
 
 const NICE_BUCKETS: &[i64] = &[5, 10, 30, 60, 300, 900, 1800, 3600];
 
@@ -191,13 +193,34 @@ pub fn top_procs(
     let mut stmt = conn.prepare_cached(
         "SELECT n.name, sum(p.cpu_ticks) AS ticks
          FROM proc_minutes p JOIN proc_names n ON n.id = p.name_id
-         WHERE p.ts > :from - 60 AND p.ts <= :to
+         WHERE p.ts > :from - 60 AND p.ts <= :to AND p.cpu_ticks > 0
          GROUP BY p.name_id ORDER BY ticks DESC LIMIT :n",
     )?;
     let rows = stmt.query_map(named_params! { ":from": from, ":to": to, ":n": n }, |r| {
         Ok(ProcUsage {
             name: r.get(0)?,
             ticks: r.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn top_mem_procs(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    n: i64,
+) -> rusqlite::Result<Vec<ProcMemory>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT n.name, max(p.rss_max) AS rss
+         FROM proc_minutes p JOIN proc_names n ON n.id = p.name_id
+         WHERE p.ts > :from - 60 AND p.ts <= :to AND p.rss_max > 0
+         GROUP BY p.name_id ORDER BY rss DESC LIMIT :n",
+    )?;
+    let rows = stmt.query_map(named_params! { ":from": from, ":to": to, ":n": n }, |r| {
+        Ok(ProcMemory {
+            name: r.get(0)?,
+            rss_bytes: r.get(1)?,
         })
     })?;
     rows.collect()
@@ -334,8 +357,10 @@ mod tests {
         let mut conn = db::open_rw_in_memory().unwrap();
         db::attach_live(&conn, None).unwrap();
         conn.execute_batch(
-            "INSERT INTO proc_names (id, name) VALUES (1, 'firefox'), (2, 'cargo'), (3, 'old');
-             INSERT INTO proc_minutes VALUES (60, 1, 100), (120, 1, 50), (60, 2, 300), (0, 3, 999);",
+            "INSERT INTO proc_names (id, name) VALUES (1, 'firefox'), (2, 'cargo'), (3, 'old'), (4, 'idle');
+             INSERT INTO proc_minutes VALUES
+               (60, 1, 100, 500), (120, 1, 50, 900),
+               (60, 2, 300, 0), (0, 3, 999, 9999), (60, 4, 0, 2000);",
         )
         .unwrap();
         let top = top_procs(&conn, 60, 120, 10).unwrap();
@@ -352,12 +377,26 @@ mod tests {
                 },
             ]
         );
+        let mem = top_mem_procs(&conn, 60, 120, 10).unwrap();
+        assert_eq!(
+            mem,
+            vec![
+                ProcMemory {
+                    name: "idle".into(),
+                    rss_bytes: 2000
+                },
+                ProcMemory {
+                    name: "firefox".into(),
+                    rss_bytes: 900
+                },
+            ]
+        );
 
         db::trim(&mut conn, 60).unwrap();
         let names: i64 = conn
             .query_row("SELECT count(*) FROM proc_names", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(names, 2);
+        assert_eq!(names, 3);
     }
 
     #[test]
@@ -390,10 +429,11 @@ mod tests {
         let conn = db::open_rw_in_memory().unwrap();
         conn.execute_batch(
             "INSERT INTO proc_names (id, name) VALUES (1, 'a');
-             INSERT INTO proc_minutes VALUES (0, 1, 1), (60, 1, 10), (120, 1, 100), (180, 1, 1000);",
+             INSERT INTO proc_minutes VALUES (0, 1, 1, 10), (60, 1, 10, 400), (120, 1, 100, 200), (180, 1, 1000, 900);",
         )
         .unwrap();
         assert_eq!(top_procs(&conn, 75, 135, 10).unwrap()[0].ticks, 110);
+        assert_eq!(top_mem_procs(&conn, 75, 135, 10).unwrap()[0].rss_bytes, 400);
         assert_eq!(proc_span(75, 135), (60, 135));
         assert_eq!(proc_span(60, 600), (60, 600));
     }

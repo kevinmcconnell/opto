@@ -51,6 +51,10 @@ pub fn clk_tck() -> u64 {
     rustix::param::clock_ticks_per_second()
 }
 
+pub fn page_size() -> u64 {
+    rustix::param::page_size() as u64
+}
+
 pub fn ncpus(root: &Path) -> u64 {
     std::fs::read(root.join("proc/stat"))
         .map_or(0, |buf| parse::count_cpus(&buf))
