@@ -13,7 +13,7 @@ mod tail;
 mod time;
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use opto_core::SensorKind;
 use tail::Tail;
@@ -106,7 +106,7 @@ impl Counting {
     fn first_tail(self, mtime: SystemTime, otherwise: Tail) -> Tail {
         match self {
             Counting::Live => Tail::from_start(),
-            Counting::After(stopped_at) if unix_secs(mtime) > stopped_at => Tail::from_start(),
+            Counting::After(stopped_at) if mtime > unix_time(stopped_at) => Tail::from_start(),
             _ => otherwise,
         }
     }
@@ -124,9 +124,8 @@ impl Counting {
     }
 }
 
-fn unix_secs(time: SystemTime) -> i64 {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+fn unix_time(secs: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64)
 }
 
 impl Usage {

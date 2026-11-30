@@ -20,8 +20,23 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// Attaches the live file, and drops the rows in it of sensors gone from main, so
+    /// a sensor registered later under a reused ID cannot inherit them.
     pub fn new(conn: Connection, live: Option<&Path>) -> rusqlite::Result<Self> {
         db::attach_live(&conn, live)?;
+        for table in [
+            "sensor_samples",
+            "sensor_rollups",
+            "staged_sensor_samples",
+            "staged_sensor_rollups",
+        ] {
+            conn.execute(
+                &format!(
+                    "DELETE FROM live.{table} WHERE sensor_id NOT IN (SELECT id FROM main.sensors)"
+                ),
+                [],
+            )?;
+        }
         match live {
             Some(path) => db::set_meta(&conn, db::LIVE_DB_META, &path.to_string_lossy())?,
             None => db::remove_meta(&conn, db::LIVE_DB_META)?,
@@ -564,6 +579,26 @@ mod tests {
             query::top_procs(w.conn(), 120, 120, 10).unwrap()[0].ticks,
             50
         );
+    }
+
+    #[test]
+    fn live_rows_of_removed_sensors_are_dropped_on_open() {
+        let live =
+            std::env::temp_dir().join(format!("opto-writer-orphans-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&live);
+        let mut w = Writer::new(db::open_rw_in_memory().unwrap(), Some(&live)).unwrap();
+        w.register_sensors(&[sensor("k10temp", "Tctl"), sensor("gone", "x")])
+            .unwrap();
+        w.write_missed(&[(305, 0, 1.0), (305, 1, 2.0)]).unwrap();
+        let Writer { conn, .. } = w;
+        conn.execute_batch("DELETE FROM sensors WHERE chip = 'gone'; DETACH DATABASE live")
+            .unwrap();
+
+        let w = Writer::new(conn, Some(&live)).unwrap();
+        assert_eq!(count(w.conn(), "live.sensor_samples"), 1);
+        assert_eq!(count(w.conn(), "live.sensor_rollups"), 1);
+        drop(w);
+        let _ = std::fs::remove_file(&live);
     }
 
     #[test]
