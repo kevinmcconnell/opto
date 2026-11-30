@@ -93,6 +93,10 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         if !sys::sleep_until_wall(ts) {
             break;
         }
+        // after a suspend the sleep ends long past the tick it was for
+        if sys::wall_secs() >= ts + interval {
+            continue;
+        }
         let boot = sys::boottime_ms();
         let (dt_ms, gap) = match last {
             Some((prev_ts, prev_boot)) => {
