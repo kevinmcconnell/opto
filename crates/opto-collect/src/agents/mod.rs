@@ -1,11 +1,14 @@
 //! Usage reported by AI coding agents: rate-limit windows and tokens per response.
 //!
 //! Codex writes a quota snapshot and a token record to its session log on every API
-//! response. Claude Code and Antigravity CLI pipe the same data to a status line command,
-//! which opto ships as scripts that drop the JSON into a state directory. All are tailed here.
+//! response, and Claude Code writes the tokens of each response to its transcripts.
+//! Claude Code's quota, and Antigravity CLI's quota and tokens, reach a status line
+//! command, which opto ships as scripts that drop the JSON into a state directory. All
+//! are tailed here.
 
 mod antigravity;
 mod claude;
+mod claude_transcripts;
 mod codex;
 mod json;
 mod tail;
@@ -85,6 +88,7 @@ impl Usage {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentDirs {
     pub claude: Option<PathBuf>,
+    pub claude_projects: Option<PathBuf>,
     pub codex: Option<PathBuf>,
     pub antigravity: Option<PathBuf>,
     pub antigravity_home: Option<PathBuf>,
@@ -101,6 +105,11 @@ impl AgentDirs {
         let state_home = env_dir("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
         AgentDirs {
             claude: Some(state_home.join("opto/claude")),
+            claude_projects: Some(
+                env_dir("CLAUDE_CONFIG_DIR")
+                    .unwrap_or_else(|| home.join(".claude"))
+                    .join("projects"),
+            ),
             codex: Some(env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))),
             antigravity: Some(state_home.join("opto/antigravity")),
             antigravity_home: Some(home.join(".gemini")),
@@ -110,6 +119,7 @@ impl AgentDirs {
 
 pub struct Agents {
     claude: Option<claude::Tracker>,
+    claude_transcripts: Option<claude_transcripts::Tracker>,
     codex: Option<codex::Tracker>,
     antigravity: Option<antigravity::Tracker>,
     usage: [Usage; 3],
@@ -126,6 +136,10 @@ impl Agents {
             });
         let mut agents = Agents {
             claude: dirs.claude.as_deref().map(claude::Tracker::new),
+            claude_transcripts: dirs
+                .claude_projects
+                .as_deref()
+                .map(claude_transcripts::Tracker::new),
             codex: dirs.codex.as_deref().map(codex::Tracker::new),
             antigravity,
             usage: Default::default(),
@@ -137,7 +151,10 @@ impl Agents {
 
     fn present(&self, agent: Agent) -> bool {
         match agent {
-            Agent::Claude => self.claude.as_ref().is_some_and(|t| t.active()),
+            Agent::Claude => {
+                self.claude.as_ref().is_some_and(|t| t.active())
+                    || self.claude_transcripts.as_ref().is_some_and(|t| t.active())
+            }
             Agent::Codex => self.codex.as_ref().is_some_and(|t| t.active()),
             Agent::Antigravity => self.antigravity.as_ref().is_some_and(|t| t.active()),
         }
@@ -149,7 +166,16 @@ impl Agents {
 
     pub fn describe(&self, agent: Agent, kind: SensorKind) -> Option<String> {
         match agent {
-            Agent::Claude => self.claude.as_ref().map(|t| t.describe()),
+            Agent::Claude => {
+                let found: Vec<String> = [
+                    self.claude.as_ref().map(|t| t.describe()),
+                    self.claude_transcripts.as_ref().map(|t| t.describe()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                (!found.is_empty()).then(|| found.join(" and "))
+            }
             Agent::Codex => self.codex.as_ref().map(|t| t.describe()),
             Agent::Antigravity => self.antigravity.as_ref().map(|t| t.describe(kind)),
         }
@@ -195,6 +221,9 @@ impl Agents {
     /// Reads whatever the agents have written since the last poll.
     pub fn poll(&mut self) {
         if let Some(t) = &mut self.claude {
+            t.poll(&mut self.usage[Agent::Claude as usize]);
+        }
+        if let Some(t) = &mut self.claude_transcripts {
             t.poll(&mut self.usage[Agent::Claude as usize]);
         }
         if let Some(t) = &mut self.codex {
@@ -300,6 +329,7 @@ mod tests {
     fn fixture_agents_report_quota_and_no_startup_tokens() {
         let agents = Agents::new(&AgentDirs {
             claude: Some(fixture("claude")),
+            claude_projects: Some(fixture("claude-projects")),
             codex: Some(fixture("codex")),
             antigravity: Some(fixture("antigravity")),
             antigravity_home: Some(fixture("antigravity-home")),
@@ -354,6 +384,7 @@ mod tests {
         let scratch = Scratch::copy_of("codex");
         let mut agents = Agents::new(&AgentDirs {
             claude: None,
+            claude_projects: None,
             codex: Some(scratch.0.clone()),
             antigravity: None,
             antigravity_home: None,
@@ -376,6 +407,7 @@ mod tests {
     fn missing_dirs_give_no_sources() {
         let agents = Agents::new(&AgentDirs {
             claude: Some("/nonexistent/claude".into()),
+            claude_projects: Some("/nonexistent/claude/projects".into()),
             codex: None,
             antigravity: Some("/nonexistent/antigravity".into()),
             antigravity_home: Some("/nonexistent/gemini".into()),

@@ -1,0 +1,1 @@
+{"parentUuid":null,"isSidechain":true,"message":{"model":"claude-haiku-5-5","id":"msg_b","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}},"type":"assistant","uuid":"b1","sessionId":"s1"}

@@ -25,6 +25,14 @@ impl Tail {
         }
     }
 
+    /// Starts after the last complete line of a file of `len` bytes.
+    pub fn at_end(len: u64) -> Self {
+        Tail {
+            offset: len,
+            aligned: len == 0,
+        }
+    }
+
     /// Starts within the last `TAIL_BYTES` of a file of `len` bytes, skipping the partial
     /// line the cut lands in.
     pub fn from_end(len: u64) -> Self {

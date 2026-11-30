@@ -1,8 +1,8 @@
-//! Claude Code runs a status line command after every assistant message and pipes the
-//! session's JSON to it. The `opto-claude-statusline` script appends that JSON as one
-//! line to `<session_id>.jsonl` in opto's state directory, and this tracker tails those
-//! files. `context_window` holds the token counts of the most recent API response, so a
-//! line counts as a response when the session's API time has moved on.
+//! Claude Code pipes the session's JSON to a status line command, which is the only place
+//! it reports its rate-limit windows. The `opto-claude-statusline` script appends that
+//! JSON as one line to `<session_id>.jsonl` in opto's state directory, and this tracker
+//! tails those files. Claude Code runs the command too seldom to count tokens by, so
+//! `claude_transcripts` counts them instead.
 
 use std::collections::HashMap;
 use std::fs;
@@ -25,7 +25,6 @@ pub struct Tracker {
 struct Session {
     tail: Tail,
     mtime: SystemTime,
-    api_ms: Option<i64>,
     seen: bool,
 }
 
@@ -76,7 +75,6 @@ impl Tracker {
                         Tail::from_end(len)
                     },
                     mtime,
-                    api_ms: None,
                     seen: false,
                 });
             state.seen = true;
@@ -98,8 +96,6 @@ impl Tracker {
         let Some(state) = self.sessions.get_mut(path) else {
             return;
         };
-        let count_tokens = self.primed;
-        let api_ms = &mut state.api_ms;
         state.tail.read(path, len, &mut self.buf, |doc| {
             if let Some(limits) = json::value(doc, "rate_limits") {
                 for (key, label) in WINDOWS {
@@ -119,17 +115,6 @@ impl Tracker {
                     );
                 }
             }
-            let now_ms =
-                json::value(doc, "cost").and_then(|c| json::integer(c, "total_api_duration_ms"));
-            if count_tokens
-                && now_ms.is_some()
-                && now_ms != *api_ms
-                && let Some(context) = json::value(doc, "context_window")
-            {
-                let count = |key| json::integer(context, key).unwrap_or(0).max(0) as u64;
-                usage.add_tokens(count("total_input_tokens"), count("total_output_tokens"));
-            }
-            *api_ms = now_ms;
         });
     }
 
@@ -161,14 +146,14 @@ mod tests {
             .collect()
     }
 
-    fn status(api_ms: i64, input: i64, output: i64, limits: &str) -> String {
+    fn status(api_ms: i64, limits: &str) -> String {
         format!(
-            r#"{{"session_id":"s2","cost":{{"total_cost_usd":0.1,"total_api_duration_ms":{api_ms}}},"context_window":{{"total_input_tokens":{input},"total_output_tokens":{output},"current_usage":null}}{limits}}}"#
+            r#"{{"session_id":"s2","cost":{{"total_cost_usd":0.1,"total_api_duration_ms":{api_ms}}},"context_window":{{"total_input_tokens":20000,"total_output_tokens":300,"current_usage":null}}{limits}}}"#
         )
     }
 
     #[test]
-    fn startup_reads_the_latest_quota_but_not_tokens() {
+    fn startup_reads_the_latest_quota() {
         let mut t = Tracker::new(&fixture("claude"));
         assert!(t.active());
         let mut u = Usage::default();
@@ -179,34 +164,23 @@ mod tests {
     }
 
     #[test]
-    fn counts_each_response_once_even_several_per_poll() {
+    fn later_lines_update_the_quota_and_count_no_tokens() {
         let scratch = Scratch::copy_of("claude");
         let mut t = Tracker::new(&scratch.0);
         let mut u = Usage::default();
         t.poll(&mut u);
 
-        let other = scratch.0.join("s2.jsonl");
         let mut f = fs::OpenOptions::new()
             .append(true)
             .create(true)
-            .open(&other)
+            .open(scratch.0.join("s2.jsonl"))
             .unwrap();
-        writeln!(f, "{}", status(100, 20_000, 300, "")).unwrap();
-        writeln!(f, "{}", status(100, 20_000, 300, "")).unwrap();
-        writeln!(f, "{}", status(180, 21_000, 10, "")).unwrap();
-        t.poll(&mut u);
-        assert_eq!(
-            (u.input_tokens, u.output_tokens),
-            (41_000, 310),
-            "a rerun without an API call adds nothing"
-        );
-        assert_eq!(windows(&u), vec![("5h", 23.5), ("7d", 41.2)]);
-
+        writeln!(f, "{}", status(100, "")).unwrap();
         let limits = r#","rate_limits":{"five_hour":{"used_percentage":30,"resets_at":5}}"#;
-        writeln!(f, "{}", status(250, 1_000, 1, limits)).unwrap();
+        writeln!(f, "{}", status(250, limits)).unwrap();
         t.poll(&mut u);
-        assert_eq!((u.input_tokens, u.output_tokens), (42_000, 311));
         assert_eq!(windows(&u), vec![("5h", 30.0), ("7d", 41.2)]);
+        assert_eq!((u.input_tokens, u.output_tokens), (0, 0));
     }
 
     #[test]

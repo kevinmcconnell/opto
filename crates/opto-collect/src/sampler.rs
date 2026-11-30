@@ -663,6 +663,7 @@ mod tests {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let agents = Agents::new(&crate::agents::AgentDirs {
             claude: Some(fixtures.join("agents/claude")),
+            claude_projects: Some(fixtures.join("agents/claude-projects")),
             codex: Some(fixtures.join("agents/codex")),
             antigravity: Some(fixtures.join("agents/antigravity")),
             antigravity_home: Some(fixtures.join("agents/antigravity-home")),
