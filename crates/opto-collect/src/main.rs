@@ -72,15 +72,16 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         .map(|ts| ts.max(sys::wall_secs() - retention));
     // samples left behind by a crash are still in the live file
     flush_and_trim(&mut writer, i64::MAX, flushed, retention, &mut next_trim);
+    let through = sys::wall_secs() / interval * interval;
     let mut sampler = Sampler::new(
         &args.root,
         clk_tck,
         sys::page_size(),
         Agents::new(&AgentDirs::from_env(), stopped_at),
     );
+    sampler.set_interval(interval);
     writer.register_sensors(&sampler.discovery.sensors)?;
     if let Some(after) = stopped_at {
-        let through = sys::wall_secs() / interval * interval;
         let missed = sampler.missed_token_samples(after, through, interval);
         if let Err(e) = writer.write_missed(&missed) {
             eprintln!("opto-collect: writing missed agent tokens: {e}");

@@ -246,6 +246,7 @@ pub struct Sampler {
     agents: Agents,
     agent_sources: usize,
     tokens_since: Option<i64>,
+    interval: Option<i64>,
     pub discovery: Discovery,
     pub procs: ProcTracker,
     pub sample: Sample,
@@ -282,6 +283,7 @@ impl Sampler {
             agents,
             agent_sources: 0,
             tokens_since: None,
+            interval: None,
             discovery: Discovery::default(),
             procs: ProcTracker::default(),
             sample: Sample::default(),
@@ -303,6 +305,12 @@ impl Sampler {
         self.net.set_names(&self.discovery.net_ifaces);
         self.disk.set_names(&self.discovery.disks);
         self.procs.totals.clear();
+    }
+
+    /// The seconds between samples. Agent tokens read after a longer gap, such as a
+    /// suspend, were made within the last of them.
+    pub fn set_interval(&mut self, secs: i64) {
+        self.interval = Some(secs);
     }
 
     /// Token rates, as `(ts, sensor index, value)`, for the sample times after `after` up
@@ -412,7 +420,7 @@ impl Sampler {
         let token_ms = self
             .tokens_since
             .filter(|&since| ts > since)
-            .map(|since| (ts - since) * 1000);
+            .map(|since| (ts - since).min(self.interval.unwrap_or(i64::MAX)) * 1000);
         s.sensors.clear();
         for (i, src) in self.discovery.sensors.iter().enumerate() {
             let value = match &src.reading {
@@ -434,7 +442,7 @@ impl Sampler {
         if token_ms.is_some() {
             self.agents.end_sample();
         }
-        self.tokens_since = Some(ts);
+        self.tokens_since = self.tokens_since.max(Some(ts));
 
         self.sample_procs()
     }
@@ -695,6 +703,44 @@ mod tests {
         assert!(kept.iter().any(|(n, _)| n == "idle-25"));
         assert!(kept.iter().any(|(n, _)| n == "idle-06"));
         assert!(!kept.iter().any(|(n, _)| n == "idle-05"));
+    }
+
+    #[test]
+    fn tokens_read_after_a_suspend_are_rated_over_one_interval() {
+        let dir = std::env::temp_dir().join(format!("opto-sampler-suspend-{}", std::process::id()));
+        let day = dir.join("sessions/2026/11/30");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&day).unwrap();
+        let log = day.join("rollout-a.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let agents = Agents::new(
+            &crate::agents::AgentDirs {
+                codex: Some(dir.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut s = Sampler::new(&fixtures.join("amd"), 100, 4096, agents);
+        s.set_interval(5);
+        s.take(1000, 0).unwrap();
+        s.take(1005, 5000).unwrap();
+
+        std::fs::write(
+            &log,
+            r#"{"timestamp":"2026-11-30T16:00:00Z","type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":50,"output_tokens":5}}}
+"#,
+        )
+        .unwrap();
+        s.take(4605, 3_600_000).unwrap();
+        let input = s
+            .discovery
+            .sensors
+            .iter()
+            .position(|x| x.chip == "codex" && x.label == "input")
+            .unwrap();
+        assert!(s.sample.sensors.contains(&(input, 600.0)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
