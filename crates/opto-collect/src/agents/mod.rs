@@ -12,6 +12,7 @@ mod claude_transcripts;
 mod codex;
 mod json;
 mod tail;
+mod time;
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
