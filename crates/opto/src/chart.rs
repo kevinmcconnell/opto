@@ -44,6 +44,20 @@ struct Plot {
     height: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Rect {
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
 struct Data {
     from: i64,
     to: i64,
@@ -53,7 +67,9 @@ struct Data {
     y_range: YRange,
     format: Format,
     plot: Plot,
-    hover_x: Option<f64>,
+    legend: Vec<Rect>,
+    focus: Option<usize>,
+    pointer: Option<(f64, f64)>,
     drag: Option<(f64, f64)>,
     on_zoom: Option<Rc<dyn Fn(i64, i64)>>,
     palette: Option<Palette>,
@@ -74,6 +90,19 @@ impl Data {
 
     fn in_plot(&self, x: f64) -> bool {
         x >= self.plot.left && x <= self.plot.left + self.plot.width
+    }
+
+    fn emphasis(&self, series: usize) -> f64 {
+        match self.focus {
+            Some(f) if f != series => DIM_ALPHA,
+            _ => 1.0,
+        }
+    }
+
+    fn draw_order(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.series.len())
+            .filter(|&i| Some(i) != self.focus)
+            .chain(self.focus)
     }
 }
 
@@ -137,6 +166,7 @@ const FILL_TOP_ALPHA: f64 = 0.35;
 const FILL_BOTTOM_ALPHA: f64 = 0.05;
 const LABEL_ALPHA: f64 = 0.55;
 const GRID_ALPHA: f64 = 0.12;
+const DIM_ALPHA: f64 = 0.25;
 
 impl TimeSeriesChart {
     pub fn new(format: Format, y_range: YRange) -> Self {
@@ -154,7 +184,9 @@ impl TimeSeriesChart {
             y_range,
             format,
             plot: Plot::default(),
-            hover_x: None,
+            legend: Vec::new(),
+            focus: None,
+            pointer: None,
             drag: None,
             on_zoom: None,
             palette: None,
@@ -219,13 +251,13 @@ impl TimeSeriesChart {
 
         let motion = gtk::EventControllerMotion::new();
         let (data, area) = (self.data.clone(), self.area.clone());
-        motion.connect_motion(move |_, x, _| {
-            data.borrow_mut().hover_x = Some(x);
+        motion.connect_motion(move |_, x, y| {
+            data.borrow_mut().pointer = Some((x, y));
             area.queue_draw();
         });
         let (data, area) = (self.data.clone(), self.area.clone());
         motion.connect_leave(move |_| {
-            data.borrow_mut().hover_x = None;
+            data.borrow_mut().pointer = None;
             area.queue_draw();
         });
         self.area.add_controller(motion);
@@ -233,12 +265,12 @@ impl TimeSeriesChart {
         let data = self.data.clone();
         let table = RefCell::new(None::<TooltipTable>);
         self.area
-            .connect_query_tooltip(move |_, x, _, keyboard, tooltip| {
+            .connect_query_tooltip(move |_, x, y, keyboard, tooltip| {
                 if keyboard {
                     return false;
                 }
                 let d = data.borrow();
-                if d.series.is_empty() || !d.in_plot(x as f64) {
+                if d.series.is_empty() || !d.in_plot(x as f64) || (y as f64) < d.plot.top {
                     return false;
                 }
                 let mut table = table.borrow_mut();
@@ -342,11 +374,16 @@ fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, width: f64, height: f64, d
     layout.set_text("0");
     let text_h = layout.pixel_size().1 as f64;
 
-    let legend_h = if d.series.len() > 1 {
-        draw_legend(cr, &layout, d, width, fg, text_h)
+    d.legend = if d.series.len() > 1 {
+        legend_entries(&layout, d, width, text_h)
     } else {
-        0.0
+        Vec::new()
     };
+    d.focus = d
+        .pointer
+        .and_then(|(x, y)| d.legend.iter().position(|r| r.contains(x, y)));
+    let legend_h = d.legend.last().map_or(0.0, |last| last.y + last.h + 2.0);
+    draw_legend(cr, &layout, d, fg, text_h);
 
     let (top_value, ticks, label_w) = y_axis(d, &layout);
     let labels: Vec<String> = ticks.iter().map(|&v| d.format.format(v)).collect();
@@ -388,12 +425,14 @@ fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, width: f64, height: f64, d
     cr.save().ok();
     cr.rectangle(p.left, p.top - 2.0, p.width, p.height + 2.0);
     cr.clip();
-    for s in &d.series {
+    for i in d.draw_order() {
+        let s = &d.series[i];
+        let color = palette::resolve(s.color, d.palette.as_ref(), fg);
         draw_series(
             cr,
             d,
             s,
-            palette::resolve(s.color, d.palette.as_ref(), fg),
+            with_alpha(color, d.emphasis(i)),
             line_width,
             &y_of,
             bottom,
@@ -401,7 +440,7 @@ fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, width: f64, height: f64, d
     }
     cr.restore().ok();
 
-    if let Some(x) = d.hover_x.filter(|&x| d.in_plot(x)) {
+    if let Some((x, _)) = d.pointer.filter(|&(x, y)| d.in_plot(x) && y >= p.top) {
         let x = x.round() + 0.5;
         set_color(cr, &with_alpha(fg, 0.35));
         cr.set_line_width(1.0);
@@ -418,34 +457,50 @@ fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, width: f64, height: f64, d
     }
 }
 
-fn draw_legend(
-    cr: &cairo::Context,
-    layout: &pango::Layout,
-    d: &Data,
-    width: f64,
-    fg: gdk::RGBA,
-    text_h: f64,
-) -> f64 {
-    let swatch = (text_h * 0.6).round();
+fn swatch_size(text_h: f64) -> f64 {
+    (text_h * 0.6).round()
+}
+
+fn legend_entries(layout: &pango::Layout, d: &Data, width: f64, text_h: f64) -> Vec<Rect> {
+    let swatch = swatch_size(text_h);
     let row_h = text_h + 4.0;
     let (mut x, mut y) = (4.0, 0.0);
-    for s in &d.series {
-        layout.set_text(&s.label);
-        let lw = layout.pixel_size().0 as f64;
-        let item_w = swatch + 5.0 + lw + 14.0;
-        if x > 4.0 && x + item_w > width {
-            x = 4.0;
-            y += row_h;
-        }
-        set_color(cr, &palette::resolve(s.color, d.palette.as_ref(), fg));
-        rounded_rect(cr, x, y + (text_h - swatch) / 2.0, swatch, swatch, 2.0);
+    d.series
+        .iter()
+        .map(|s| {
+            layout.set_text(&s.label);
+            let w = swatch + 5.0 + layout.pixel_size().0 as f64 + 14.0;
+            if x > 4.0 && x + w > width {
+                x = 4.0;
+                y += row_h;
+            }
+            let entry = Rect { x, y, w, h: row_h };
+            x += w;
+            entry
+        })
+        .collect()
+}
+
+fn draw_legend(cr: &cairo::Context, layout: &pango::Layout, d: &Data, fg: gdk::RGBA, text_h: f64) {
+    let swatch = swatch_size(text_h);
+    for (i, (s, entry)) in d.series.iter().zip(&d.legend).enumerate() {
+        let emphasis = d.emphasis(i);
+        let color = palette::resolve(s.color, d.palette.as_ref(), fg);
+        set_color(cr, &with_alpha(color, emphasis));
+        rounded_rect(
+            cr,
+            entry.x,
+            entry.y + (text_h - swatch) / 2.0,
+            swatch,
+            swatch,
+            2.0,
+        );
         let _ = cr.fill();
-        set_color(cr, &with_alpha(fg, 0.75));
-        cr.move_to(x + swatch + 5.0, y);
+        layout.set_text(&s.label);
+        set_color(cr, &with_alpha(fg, 0.75 * emphasis));
+        cr.move_to(entry.x + swatch + 5.0, entry.y);
         pangocairo::functions::show_layout(cr, layout);
-        x += item_w;
     }
-    y + row_h + 2.0
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -562,8 +617,9 @@ fn draw_series(
                 color.green() as f64,
                 color.blue() as f64,
             );
-            gradient.add_color_stop_rgba(0.0, r, g, b, FILL_TOP_ALPHA);
-            gradient.add_color_stop_rgba(1.0, r, g, b, FILL_BOTTOM_ALPHA);
+            let a = color.alpha() as f64;
+            gradient.add_color_stop_rgba(0.0, r, g, b, FILL_TOP_ALPHA * a);
+            gradient.add_color_stop_rgba(1.0, r, g, b, FILL_BOTTOM_ALPHA * a);
             let _ = cr.set_source(&gradient);
             let _ = cr.fill();
         }
@@ -691,7 +747,9 @@ mod tests {
                 width: 1000.0,
                 height: 100.0,
             },
-            hover_x: None,
+            legend: Vec::new(),
+            focus: None,
+            pointer: None,
             drag: None,
             on_zoom: None,
             palette: None,
@@ -729,6 +787,26 @@ mod tests {
             ),
             vec![1, 1]
         );
+    }
+
+    #[test]
+    fn focused_series_draws_last_and_others_dim() {
+        let mut d = data(10, &[]);
+        d.series = (0..3)
+            .map(|_| Series {
+                label: String::new(),
+                points: Vec::new(),
+                style: Style::Line,
+                color: ColorRole::Accent,
+            })
+            .collect();
+        assert_eq!(d.draw_order().collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(d.emphasis(0), 1.0);
+
+        d.focus = Some(1);
+        assert_eq!(d.draw_order().collect::<Vec<_>>(), vec![0, 2, 1]);
+        assert_eq!(d.emphasis(1), 1.0);
+        assert_eq!(d.emphasis(0), DIM_ALPHA);
     }
 
     #[test]
