@@ -68,6 +68,7 @@ impl ProcPanel {
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header.set_hexpand(false);
         let title = gtk::Label::new(Some("Top Processes"));
         title.add_css_class("heading");
         title.set_xalign(0.0);

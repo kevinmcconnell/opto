@@ -37,6 +37,7 @@ pub struct Snapshot {
     pub sys_stats: SysStats,
     pub sensor_stats: HashMap<i64, Stats>,
     pub procs: Vec<ProcUsage>,
+    #[serde(default)]
     pub mem_procs: Vec<ProcMemory>,
     pub meta: Meta,
     pub oldest: Option<i64>,
@@ -360,6 +361,28 @@ mod tests {
 
         db::open_rw(&path).unwrap();
         assert_eq!(reader.snapshot(&QUERY).unwrap().oldest, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snapshot_json_is_compatible_with_v2_peers() {
+        let path = seeded_db("compat");
+        let snap = Reader::new(path.clone()).snapshot(&QUERY).unwrap();
+        let mut value = serde_json::to_value(&snap).unwrap();
+        value.as_object_mut().unwrap().remove("mem_procs");
+
+        let from_v2: Snapshot = serde_json::from_value(value).unwrap();
+        assert!(from_v2.mem_procs.is_empty());
+        assert_eq!(from_v2.procs, snap.procs);
+
+        #[derive(Deserialize)]
+        struct V2Snapshot {
+            procs: Vec<ProcUsage>,
+        }
+        let v3_json = serde_json::to_string(&snap).unwrap();
+        let as_v2: V2Snapshot = serde_json::from_str(&v3_json).unwrap();
+        assert_eq!(as_v2.procs, snap.procs);
+
         let _ = std::fs::remove_file(&path);
     }
 }

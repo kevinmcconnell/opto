@@ -333,6 +333,7 @@ impl Viewer {
         margins(self.procs.root.upcast_ref(), 12);
         let side = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(false)
             .width_request(340)
             .child(&self.procs.root)
             .build();
