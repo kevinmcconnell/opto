@@ -698,8 +698,6 @@ mod tests {
                 claude: Some(fixtures.join("agents/claude")),
                 claude_projects: Some(fixtures.join("agents/claude-projects")),
                 codex: Some(fixtures.join("agents/codex")),
-                antigravity: Some(fixtures.join("agents/antigravity")),
-                antigravity_home: Some(fixtures.join("agents/antigravity-home")),
             },
             None,
         );
@@ -759,11 +757,6 @@ mod tests {
         };
         assert!(first.sensors.contains(&(agent("codex", "7d"), 72.0)));
         assert!(first.sensors.contains(&(agent("claude", "5h"), 76.5)));
-        assert!(
-            first
-                .sensors
-                .contains(&(agent("antigravity", "gemini 5h"), 82.5))
-        );
         assert!(
             first.sensors.iter().all(|x| x.0 != agent("codex", "input")),
             "no token rate without an interval"

@@ -34,17 +34,15 @@ make install
 
 This builds in release mode, installs both binaries to `~/.local/bin`,
 installs the desktop file, icon and user service, starts the collector, and
-sets up the [Claude Code and Antigravity CLI status lines](#ai-agents).
+sets up the [Claude Code status line](#ai-agents).
 Run `make uninstall` to remove it all again.
 
 The last steps are `opto setup`, which you can run yourself at any time.
-`opto setup service` enables and starts the collector's user service,
-`opto setup claude` sets up Claude Code's status line, and
-`opto setup antigravity` sets up Antigravity CLI's status line; plain
-`opto setup` does all of them, skipping agents that are not installed.
-`opto remove`, `opto remove service`, `opto remove claude` and
-`opto remove antigravity` undo them. Removing the service keeps the
-recorded data. Setup restarts a running collector only when the installed
+`opto setup service` enables and starts the collector's user service, and
+`opto setup claude` sets up Claude Code's status line; plain `opto setup`
+does both, skipping Claude Code if it is not installed. `opto remove`,
+`opto remove service` and `opto remove claude` undo them. Removing the
+service keeps the recorded data. Setup restarts a running collector only when the installed
 binary differs from the one it runs, so running it again leaves no gap in the
 charts.
 
@@ -81,9 +79,9 @@ security key touch itself.
 
 ## AI agents
 
-Opto can chart how much of your Codex, Claude Code and Antigravity CLI rate
-limits remains, and the tokens each agent is consuming. None of them need
-network access or credentials. Both cards appear once an agent has reported
+Opto can chart how much of your Codex and Claude Code rate limits remains,
+and the tokens each agent is consuming. Neither needs network access or
+credentials. Both cards appear once an agent has reported
 something.
 
 **Codex** needs no setup. The collector tails the session logs under
@@ -110,39 +108,18 @@ in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`):
 }
 ```
 
-**Antigravity** token usage needs no setup: the collector tails local
-transcripts under `~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`,
-covering interactive TUI, ACP, and headless (`-p`) sessions. For rate-limit
-quotas, `make install` installs `opto-antigravity-statusline`, which saves
-status line JSON payloads under `~/.local/state/opto/antigravity/`, and
-`opto setup antigravity` adds it to `~/.gemini/antigravity-cli/settings.json`
-with `"stack_with_default": true` so Antigravity's built-in status line stays
-visible:
-
-```json
-{
-  "statusLine": {
-    "type": "command",
-    "command": "opto-antigravity-statusline",
-    "stack_with_default": true
-  }
-}
-```
-
-For either status line, if the helper's directory is not on your `PATH`, setup
-writes the helper's full path instead. It is safe to run again: it adds only
+If the helper's directory is not on your `PATH`, setup writes the helper's
+full path instead. It is safe to run again: it adds only
 that key, leaves the rest of the file as it was, and does nothing if it is
 already set. If you already have a different status line it leaves it alone and
 warns; add a line to your script that pipes its input through the helper as
 well.
 
-`opto remove claude` and `opto remove antigravity`, which `make uninstall`
-runs, take the key out again if it still runs only opto's helper, and leave any
-other status line alone.
+`opto remove claude`, which `make uninstall` runs, takes the key out again
+if it still runs only opto's helper, and leaves any other status line alone.
 
 The Claude Code rate-limit fields appear only on claude.ai Pro and Max
-subscriptions. Antigravity CLI reports quota updates in interactive TUI
-sessions.
+subscriptions.
 
 Token counts survive a stopped collector. When it starts again, it reads the
 responses the agents logged after its last sample and records their tokens at

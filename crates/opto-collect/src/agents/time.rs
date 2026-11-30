@@ -1,11 +1,7 @@
 //! Unix seconds from the RFC 3339 timestamps the agents write in their logs.
 
-pub fn parse_rfc3339(s: &[u8]) -> Option<i64> {
-    parse(s).map(|(secs, _)| secs)
-}
-
 /// The first whole second at or after the timestamp.
-pub fn parse_rfc3339_ceil(s: &[u8]) -> Option<i64> {
+pub fn parse_rfc3339(s: &[u8]) -> Option<i64> {
     parse(s).map(|(secs, fraction)| secs + i64::from(fraction))
 }
 
@@ -111,17 +107,17 @@ mod tests {
         );
         assert_eq!(
             parse_rfc3339(b"2026-11-29T18:00:00.123456Z"),
-            Some(1_795_975_200)
+            Some(1_795_975_201)
         );
         assert_eq!(parse_rfc3339(b"2024-02-29T00:00:00Z"), Some(1_709_164_800));
         assert_eq!(parse_rfc3339(b"2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_rfc3339(b"not-a-timestamp"), None);
         assert_eq!(
-            parse_rfc3339_ceil(b"2026-11-29T18:00:00.250Z"),
+            parse_rfc3339(b"2026-11-29T18:00:00.250Z"),
             Some(1_795_975_201)
         );
         assert_eq!(
-            parse_rfc3339_ceil(b"2026-11-29T18:00:00.000Z"),
+            parse_rfc3339(b"2026-11-29T18:00:00.000Z"),
             Some(1_795_975_200)
         );
         assert_eq!(parse_rfc3339(b"2026-11-29T18:00:00.Z"), None);

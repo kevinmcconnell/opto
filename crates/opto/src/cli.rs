@@ -22,7 +22,7 @@ pub struct Cli {
 pub enum Command {
     /// Open the viewer (the default when no command is given)
     View(View),
-    /// Start the collector and connect Claude Code and Antigravity CLI, or set up just one of them
+    /// Start the collector and connect Claude Code, or set up just one of them
     Setup { tool: Option<Tool> },
     /// Undo what `setup` did; the recorded data is kept
     Remove { tool: Option<Tool> },
@@ -47,8 +47,6 @@ pub enum Tool {
     Service,
     /// Claude Code's status line, which feeds the Claude card
     Claude,
-    /// Antigravity CLI's status line, which feeds the Antigravity card
-    Antigravity,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -106,12 +104,6 @@ mod tests {
             parse(&["remove", "claude"]).command,
             Some(Command::Remove {
                 tool: Some(Tool::Claude)
-            })
-        ));
-        assert!(matches!(
-            parse(&["setup", "antigravity"]).command,
-            Some(Command::Setup {
-                tool: Some(Tool::Antigravity)
             })
         ));
         assert!(Cli::try_parse_from(["opto", "setup", "vim"]).is_err());

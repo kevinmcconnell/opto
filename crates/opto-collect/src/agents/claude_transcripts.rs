@@ -167,7 +167,7 @@ fn process_line(
     let at = || {
         timestamp
             .and_then(|t| t.strip_prefix(b"\"")?.strip_suffix(b"\""))
-            .and_then(time::parse_rfc3339_ceil)
+            .and_then(time::parse_rfc3339)
     };
     counting.count(usage, at, input, output);
 }

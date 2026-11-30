@@ -65,21 +65,15 @@ fn run(action: Action, tool: Option<Tool>) -> i32 {
             } else {
                 println!("opto: Claude Code not found; skipping its status line");
             }
-            if integrate::antigravity_installed() {
-                tools.push(Tool::Antigravity);
-            } else {
-                println!("opto: Antigravity CLI not found; skipping its status line");
-            }
             tools
         }
-        (Action::Remove, None) => vec![Tool::Claude, Tool::Antigravity, Tool::Service],
+        (Action::Remove, None) => vec![Tool::Claude, Tool::Service],
     };
     tools
         .into_iter()
         .map(|tool| match tool {
             Tool::Service => service::service(action),
             Tool::Claude => integrate::claude(action),
-            Tool::Antigravity => integrate::antigravity(action),
         })
         .fold(0, |first, code| if first != 0 { first } else { code })
 }

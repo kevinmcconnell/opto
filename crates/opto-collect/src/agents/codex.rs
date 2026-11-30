@@ -152,7 +152,7 @@ fn process_line(
             let count = |key| json::integer(tokens, key).unwrap_or(0).max(0) as u64;
             counting.count(
                 usage,
-                || json::string(line, "timestamp").and_then(time::parse_rfc3339_ceil),
+                || json::string(line, "timestamp").and_then(time::parse_rfc3339),
                 count("input_tokens"),
                 count("output_tokens"),
             );
