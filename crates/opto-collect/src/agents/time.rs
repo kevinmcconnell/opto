@@ -1,12 +1,12 @@
-//! Unix seconds from the RFC 3339 timestamps the agents write in their logs.
+//! Unix time from the RFC 3339 timestamps the agents write in their logs.
 
 /// The first whole second at or after the timestamp.
 pub fn parse_rfc3339(s: &[u8]) -> Option<i64> {
-    parse(s).map(|(secs, fraction)| secs + i64::from(fraction))
+    parse_rfc3339_millis(s).map(|ms| (ms + 999).div_euclid(1000))
 }
 
-/// Whole seconds, and whether a fraction of a second follows them.
-fn parse(s: &[u8]) -> Option<(i64, bool)> {
+/// Milliseconds, rounded up.
+pub fn parse_rfc3339_millis(s: &[u8]) -> Option<i64> {
     if s.len() < 20
         || s[4] != b'-'
         || s[7] != b'-'
@@ -34,13 +34,19 @@ fn parse(s: &[u8]) -> Option<(i64, bool)> {
     let sec = sec.min(59);
 
     let mut rest = &s[19..];
-    let mut fraction = false;
+    let mut millis = 0;
     if let Some((b'.', after_dot)) = rest.split_first() {
         let frac_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
             return None;
         }
-        fraction = after_dot[..frac_len].iter().any(|&b| b != b'0');
+        let digits = &after_dot[..frac_len];
+        millis = digits
+            .iter()
+            .chain([b'0'; 3].iter())
+            .take(3)
+            .fold(0, |n, d| n * 10 + i64::from(d - b'0'))
+            + i64::from(digits.iter().skip(3).any(|&d| d != b'0'));
         rest = &after_dot[frac_len..];
     }
 
@@ -65,10 +71,7 @@ fn parse(s: &[u8]) -> Option<(i64, bool)> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
 
-    Some((
-        days * 86_400 + hour * 3600 + min * 60 + sec - offset,
-        fraction,
-    ))
+    Some((days * 86_400 + hour * 3600 + min * 60 + sec - offset) * 1000 + millis)
 }
 
 fn parse_digits(bytes: &[u8]) -> Option<i64> {
@@ -112,6 +115,14 @@ mod tests {
         assert_eq!(parse_rfc3339(b"2024-02-29T00:00:00Z"), Some(1_709_164_800));
         assert_eq!(parse_rfc3339(b"2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_rfc3339(b"not-a-timestamp"), None);
+        assert_eq!(
+            parse_rfc3339_millis(b"2026-11-29T18:00:00.1234Z"),
+            Some(1_795_975_200_124)
+        );
+        assert_eq!(
+            parse_rfc3339_millis(b"2026-11-29T18:00:00.5Z"),
+            Some(1_795_975_200_500)
+        );
         assert_eq!(
             parse_rfc3339(b"2026-11-29T18:00:00.250Z"),
             Some(1_795_975_201)

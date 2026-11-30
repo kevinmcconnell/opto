@@ -245,6 +245,7 @@ pub struct Sampler {
     disk: PairCounters,
     agents: Agents,
     agent_sources: usize,
+    tokens_since: Option<i64>,
     pub discovery: Discovery,
     pub procs: ProcTracker,
     pub sample: Sample,
@@ -280,6 +281,7 @@ impl Sampler {
             disk: PairCounters::default(),
             agents,
             agent_sources: 0,
+            tokens_since: None,
             discovery: Discovery::default(),
             procs: ProcTracker::default(),
             sample: Sample::default(),
@@ -321,6 +323,7 @@ impl Sampler {
                 _ => None,
             })
             .collect();
+        self.tokens_since = Some(through);
         self.agents
             .missed_samples(after, through, interval)
             .into_iter()
@@ -406,6 +409,10 @@ impl Sampler {
         let (busy_freq, fastest_freq) = core_frequencies(self.physical_cores.iter().copied());
 
         self.agents.poll();
+        let token_ms = self
+            .tokens_since
+            .filter(|&since| ts > since)
+            .map(|since| (ts - since) * 1000);
         s.sensors.clear();
         for (i, src) in self.discovery.sensors.iter().enumerate() {
             let value = match &src.reading {
@@ -417,16 +424,17 @@ impl Sampler {
                 Reading::FastestFreq => fastest_freq,
                 Reading::Quota { agent, window } => self.agents.quota(*agent, *window, ts),
                 Reading::Tokens { agent, direction } => {
-                    self.agents.tokens(*agent, *direction, dt_ms)
+                    token_ms.and_then(|ms| self.agents.tokens(*agent, *direction, ms))
                 }
             };
             if let Some(v) = value {
                 s.sensors.push((i, v));
             }
         }
-        if dt_ms > 0 {
+        if token_ms.is_some() {
             self.agents.end_sample();
         }
+        self.tokens_since = Some(ts);
 
         self.sample_procs()
     }
