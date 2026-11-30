@@ -167,6 +167,7 @@ const FILL_BOTTOM_ALPHA: f64 = 0.05;
 const LABEL_ALPHA: f64 = 0.55;
 const GRID_ALPHA: f64 = 0.12;
 const DIM_ALPHA: f64 = 0.25;
+const LEGEND_GAP: f64 = 14.0;
 
 impl TimeSeriesChart {
     pub fn new(format: Format, y_range: YRange) -> Self {
@@ -379,9 +380,7 @@ fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, width: f64, height: f64, d
     } else {
         Vec::new()
     };
-    d.focus = d
-        .pointer
-        .and_then(|(x, y)| d.legend.iter().position(|r| r.contains(x, y)));
+    d.focus = d.pointer.and_then(|(x, y)| legend_hit(&d.legend, x, y));
     let legend_h = d.legend.last().map_or(0.0, |last| last.y + last.h + 2.0);
     draw_legend(cr, &layout, d, fg, text_h);
 
@@ -469,16 +468,28 @@ fn legend_entries(layout: &pango::Layout, d: &Data, width: f64, text_h: f64) -> 
         .iter()
         .map(|s| {
             layout.set_text(&s.label);
-            let w = swatch + 5.0 + layout.pixel_size().0 as f64 + 14.0;
-            if x > 4.0 && x + w > width {
+            let w = swatch + 5.0 + layout.pixel_size().0 as f64;
+            if x > 4.0 && x + w + LEGEND_GAP > width {
                 x = 4.0;
                 y += row_h;
             }
             let entry = Rect { x, y, w, h: row_h };
-            x += w;
+            x += w + LEGEND_GAP;
             entry
         })
         .collect()
+}
+
+fn legend_hit(legend: &[Rect], x: f64, y: f64) -> Option<usize> {
+    let half = LEGEND_GAP / 2.0;
+    legend.iter().position(|r| {
+        let hit = Rect {
+            x: r.x - half,
+            w: r.w + LEGEND_GAP,
+            ..*r
+        };
+        hit.contains(x, y)
+    })
 }
 
 fn draw_legend(cr: &cairo::Context, layout: &pango::Layout, d: &Data, fg: gdk::RGBA, text_h: f64) {
@@ -807,6 +818,23 @@ mod tests {
         assert_eq!(d.draw_order().collect::<Vec<_>>(), vec![0, 2, 1]);
         assert_eq!(d.emphasis(1), 1.0);
         assert_eq!(d.emphasis(0), DIM_ALPHA);
+    }
+
+    #[test]
+    fn legend_gap_goes_to_the_nearest_entry() {
+        let row = |x, w| Rect {
+            x,
+            y: 0.0,
+            w,
+            h: 10.0,
+        };
+        let legend = [row(4.0, 40.0), row(58.0, 30.0)];
+        assert_eq!(legend_hit(&legend, 20.0, 5.0), Some(0));
+        assert_eq!(legend_hit(&legend, 50.0, 5.0), Some(0));
+        assert_eq!(legend_hit(&legend, 52.0, 5.0), Some(1));
+        assert_eq!(legend_hit(&legend, 70.0, 5.0), Some(1));
+        assert_eq!(legend_hit(&legend, 96.0, 5.0), None);
+        assert_eq!(legend_hit(&legend, 20.0, 12.0), None);
     }
 
     #[test]
