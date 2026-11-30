@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use opto_core::SensorKind;
 
 use super::tail::Tail;
-use super::{Quota, Usage, json, time};
+use super::{Counting, Quota, Usage, json, time};
 
 const KEEP_BEHIND_NEWEST: Duration = Duration::from_secs(2 * 86400);
 const PRODUCT_DIRS: [&str; 3] = ["antigravity-cli", "antigravity", "antigravity-ide"];
@@ -21,6 +21,7 @@ pub struct Tracker {
     status_files: HashMap<FileKey, StatusFile>,
     transcripts: HashMap<PathBuf, TranscriptFile>,
     buf: Vec<u8>,
+    startup: Counting,
     primed: bool,
 }
 
@@ -40,13 +41,18 @@ struct TranscriptFile {
 }
 
 impl Tracker {
-    pub fn new(status_dir: Option<&Path>, home_dir: Option<&Path>) -> Self {
+    pub fn new(
+        status_dir: Option<&Path>,
+        home_dir: Option<&Path>,
+        stopped_at: Option<i64>,
+    ) -> Self {
         Tracker {
             status_dir: status_dir.map(Path::to_path_buf),
             home_dir: home_dir.map(Path::to_path_buf),
             status_files: HashMap::new(),
             transcripts: HashMap::new(),
             buf: Vec::new(),
+            startup: Counting::startup(stopped_at),
             primed: false,
         }
     }
@@ -237,6 +243,11 @@ impl Tracker {
         for f in self.transcripts.values_mut() {
             f.seen = false;
         }
+        let counting = if self.primed {
+            Counting::Live
+        } else {
+            self.startup
+        };
         let mut changed: Vec<(SystemTime, PathBuf, u64, File)> = Vec::new();
         for brain in brain_dirs {
             let Ok(rd) = fs::read_dir(&brain) else {
@@ -247,17 +258,12 @@ impl Tracker {
                 let Some((file, key, mtime, len)) = open_file(&path) else {
                     continue;
                 };
-                let primed = self.primed;
                 let state =
                     self.transcripts
                         .entry(path.clone())
                         .or_insert_with(|| TranscriptFile {
                             key,
-                            tail: if primed {
-                                Tail::from_start()
-                            } else {
-                                Tail::from_end(len)
-                            },
+                            tail: counting.first_tail(mtime, Tail::from_end(len)),
                             mtime,
                             max_step: None,
                             seen: false,
@@ -283,14 +289,13 @@ impl Tracker {
                 )
         });
         changed.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let count_tokens = self.primed;
         for (_, path, len, mut file) in changed {
             let Some(state) = self.transcripts.get_mut(&path) else {
                 continue;
             };
             let max_step = &mut state.max_step;
             state.tail.read_file(&mut file, len, &mut self.buf, |line| {
-                read_transcript_line(line, max_step, count_tokens, usage);
+                read_transcript_line(line, max_step, counting, usage);
             });
         }
     }
@@ -330,7 +335,7 @@ fn read_quota(doc: &[u8], usage: &mut Usage) {
 fn read_transcript_line(
     line: &[u8],
     max_step: &mut Option<i64>,
-    count_tokens: bool,
+    counting: Counting,
     usage: &mut Usage,
 ) {
     let Some(step) = json::integer(line, "step_index") else {
@@ -345,14 +350,15 @@ fn read_transcript_line(
         return;
     }
     *max_step = Some(step);
-    if !count_tokens || json::string(line, "type") != Some(b"PLANNER_RESPONSE") {
+    if json::string(line, "type") != Some(b"PLANNER_RESPONSE") {
         return;
     }
     let count = |k| json::integer(line, k).unwrap_or(0).max(0) as u64;
     let input = count("input_tokens") + count("cache_read_tokens") + count("cache_creation_tokens");
     let output = count("output_tokens");
     if input > 0 || output > 0 {
-        usage.add_tokens(input, output);
+        let at = || json::string(line, "created_at").and_then(time::parse_rfc3339);
+        counting.count(usage, at, input, output);
     }
 }
 
@@ -419,10 +425,47 @@ mod tests {
     }
 
     #[test]
+    fn startup_keeps_the_responses_made_after_the_collector_stopped() {
+        let home_dir = Scratch::copy_of("antigravity-home");
+        let transcript = fs::read_dir(home_dir.0.join("antigravity-cli/brain"))
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path()
+            .join(TRANSCRIPT_SUFFIX);
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        for (step, time) in [(90, "2026-11-29T13:00:00Z"), (91, "2026-11-29T18:00:03Z")] {
+            writeln!(
+                f,
+                "{}",
+                planner_line(step, 10, 5, 1).replace("2026-11-29T13:44:04Z", time)
+            )
+            .unwrap();
+        }
+        let mut t = Tracker::new(None, Some(&home_dir.0), Some(1_795_975_200));
+        let mut u = Usage::default();
+        t.poll(&mut u);
+        assert_eq!(
+            u.missed,
+            vec![super::super::Response {
+                at: 1_795_975_203,
+                input: 15,
+                output: 1
+            }]
+        );
+        assert_eq!((u.input_tokens, u.output_tokens), (0, 0));
+    }
+
+    #[test]
     fn startup_reads_the_latest_quota_but_not_tokens() {
         let mut t = Tracker::new(
             Some(&fixture("antigravity")),
             Some(&fixture("antigravity-home")),
+            None,
         );
         assert!(t.active());
         let mut u = Usage::default();
@@ -445,7 +488,7 @@ mod tests {
     fn counts_transcript_responses_and_updates_quota() {
         let status_dir = Scratch::copy_of("antigravity");
         let home_dir = Scratch::copy_of("antigravity-home");
-        let mut t = Tracker::new(Some(&status_dir.0), Some(&home_dir.0));
+        let mut t = Tracker::new(Some(&status_dir.0), Some(&home_dir.0), None);
         let mut u = Usage::default();
         t.poll(&mut u);
 
@@ -499,7 +542,7 @@ mod tests {
     #[test]
     fn ignores_rewritten_transcript_history_already_seen() {
         let home_dir = Scratch::copy_of("antigravity-home");
-        let mut t = Tracker::new(None, Some(&home_dir.0));
+        let mut t = Tracker::new(None, Some(&home_dir.0), None);
         let mut u = Usage::default();
         t.poll(&mut u);
         assert_eq!((u.input_tokens, u.output_tokens), (0, 0));
@@ -542,7 +585,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let status_dir = base.join("state");
         let home_dir = base.join("gemini");
-        let mut t = Tracker::new(Some(&status_dir), Some(&home_dir));
+        let mut t = Tracker::new(Some(&status_dir), Some(&home_dir), None);
         let mut u = Usage::default();
         t.poll(&mut u);
         assert!(!t.active());
@@ -562,7 +605,7 @@ mod tests {
     #[test]
     fn rotated_quota_log_drains_before_replacement() {
         let status_dir = Scratch::copy_of("antigravity");
-        let mut t = Tracker::new(Some(&status_dir.0), None);
+        let mut t = Tracker::new(Some(&status_dir.0), None, None);
         let mut u = Usage::default();
         t.poll(&mut u);
 
@@ -612,6 +655,7 @@ mod tests {
         let mut t = Tracker::new(
             Some(Path::new("/nonexistent/opto/antigravity")),
             Some(Path::new("/nonexistent/gemini")),
+            None,
         );
         assert!(!t.active());
         let mut u = Usage::default();

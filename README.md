@@ -144,6 +144,11 @@ The Claude Code rate-limit fields appear only on claude.ai Pro and Max
 subscriptions. Antigravity CLI reports quota updates in interactive TUI
 sessions.
 
+Token counts survive a stopped collector. When it starts again, it reads the
+responses the agents logged after its last sample and records their tokens at
+the times they were made, so a restart or a reboot leaves no hole in the token
+chart.
+
 ## Releasing
 
 The version is set in one place, `[workspace.package]` in `Cargo.toml`.

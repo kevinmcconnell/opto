@@ -59,13 +59,6 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     let clk_tck = sys::clk_tck();
     let mut writer = Writer::new(db::open_rw(&args.db)?, db::live_path(&args.db).as_deref())?;
     writer.write_meta(clk_tck, sys::ncpus(&args.root), &hostname(&args.root))?;
-    let mut sampler = Sampler::new(
-        &args.root,
-        clk_tck,
-        sys::page_size(),
-        Agents::new(&AgentDirs::from_env()),
-    );
-    writer.register_sensors(&sampler.discovery.sensors)?;
 
     let interval = args.interval as i64;
     let retention = args.retention_days as i64 * 86400;
@@ -76,6 +69,24 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
 
     // samples left behind by a crash are still in the live file
     flush_and_trim(&mut writer, i64::MAX, flushed, retention, &mut next_trim);
+
+    let stopped_at = writer
+        .last_sample()?
+        .map(|ts| ts.max(sys::wall_secs() - retention));
+    let mut sampler = Sampler::new(
+        &args.root,
+        clk_tck,
+        sys::page_size(),
+        Agents::new(&AgentDirs::from_env(), stopped_at),
+    );
+    writer.register_sensors(&sampler.discovery.sensors)?;
+    if let Some(after) = stopped_at {
+        let first = (sys::wall_secs() / interval + 1) * interval;
+        let missed = sampler.missed_token_samples(after, first, interval);
+        if let Err(e) = writer.write_missed(&missed) {
+            eprintln!("opto-collect: writing missed agent tokens: {e}");
+        }
+    }
 
     while !sys::stopping() {
         let ts = (sys::wall_secs() / interval + 1) * interval;
@@ -162,7 +173,7 @@ fn once(args: &Args) -> Result<(), Box<dyn Error>> {
         &args.root,
         clk_tck,
         sys::page_size(),
-        Agents::new(&AgentDirs::from_env()),
+        Agents::new(&AgentDirs::from_env(), None),
     );
     let start = sys::boottime_ms();
     sampler.take(sys::wall_secs(), 0)?;
@@ -240,7 +251,7 @@ fn human_bytes(v: f64) -> String {
 
 fn list_sensors(root: &Path) {
     let mut d = discover::discover(root);
-    let agents = Agents::new(&AgentDirs::from_env());
+    let agents = Agents::new(&AgentDirs::from_env(), None);
     d.sensors.extend(agents.sources());
     println!("sensors:");
     for s in &d.sensors {

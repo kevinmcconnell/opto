@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::tail::Tail;
-use super::{Usage, json, modified};
+use super::{Counting, Usage, json, modified, time};
 
 const RECENT_RESPONSES: usize = 16;
 const IN_USE: Duration = Duration::from_secs(600);
@@ -23,6 +23,7 @@ pub struct Tracker {
     projects: PathBuf,
     files: HashMap<PathBuf, FileState>,
     buf: Vec<u8>,
+    startup: Counting,
     primed: bool,
 }
 
@@ -33,11 +34,12 @@ struct FileState {
 }
 
 impl Tracker {
-    pub fn new(projects: &Path) -> Self {
+    pub fn new(projects: &Path, stopped_at: Option<i64>) -> Self {
         Tracker {
             projects: projects.to_path_buf(),
             files: HashMap::new(),
             buf: Vec::new(),
+            startup: Counting::startup(stopped_at),
             primed: false,
         }
     }
@@ -54,21 +56,28 @@ impl Tracker {
         for f in self.files.values_mut() {
             f.seen = false;
         }
+        let counting = if self.primed {
+            Counting::Live
+        } else {
+            self.startup
+        };
         let now = SystemTime::now();
         let mut changed = Vec::new();
         for path in transcripts(&self.projects) {
             let Some((mtime, len)) = modified(&path) else {
                 continue;
             };
-            let primed = self.primed;
             let state = self.files.entry(path.clone()).or_insert_with(|| {
                 let in_use = now.duration_since(mtime).is_ok_and(|age| age < IN_USE);
                 FileState {
-                    tail: match (primed, in_use) {
-                        (true, _) => Tail::from_start(),
-                        (false, true) => Tail::from_end(len),
-                        (false, false) => Tail::at_end(len),
-                    },
+                    tail: counting.first_tail(
+                        mtime,
+                        if in_use {
+                            Tail::from_end(len)
+                        } else {
+                            Tail::at_end(len)
+                        },
+                    ),
                     recent: VecDeque::with_capacity(RECENT_RESPONSES),
                     seen: false,
                 }
@@ -80,14 +89,13 @@ impl Tracker {
         }
         self.files.retain(|path, f| f.seen || path.exists());
         changed.sort();
-        let count_tokens = self.primed;
         for (_, path, len) in changed {
             let Some(state) = self.files.get_mut(&path) else {
                 continue;
             };
             let recent = &mut state.recent;
             state.tail.read(&path, len, &mut self.buf, |line| {
-                process_line(line, usage, recent, count_tokens)
+                process_line(line, usage, recent, counting)
             });
         }
         self.primed = true;
@@ -127,12 +135,13 @@ fn process_line(
     line: &[u8],
     usage: &mut Usage,
     recent: &mut VecDeque<Box<[u8]>>,
-    count_tokens: bool,
+    counting: Counting,
 ) {
-    let (mut kind, mut message) = (None, None);
+    let (mut kind, mut message, mut timestamp) = (None, None, None);
     json::object_entries(line, |key, value| match key {
         b"type" => kind = Some(value),
         b"message" => message = Some(value),
+        b"timestamp" => timestamp = Some(value),
         _ => {}
     });
     if kind != Some(b"\"assistant\"") {
@@ -155,9 +164,12 @@ fn process_line(
         recent.pop_front();
     }
     recent.push_back(id.into());
-    if count_tokens {
-        usage.add_tokens(input, output);
-    }
+    let at = || {
+        timestamp
+            .and_then(|t| t.strip_prefix(b"\"")?.strip_suffix(b"\""))
+            .and_then(time::parse_rfc3339)
+    };
+    counting.count(usage, at, input, output);
 }
 
 /// Input and output tokens of a `usage` object, or `None` when it reports neither.
@@ -181,6 +193,7 @@ fn counts(tokens: &[u8]) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Response;
     use super::super::tests::{Scratch, fixture};
     use super::*;
     use std::io::Write;
@@ -206,7 +219,7 @@ mod tests {
 
     #[test]
     fn startup_counts_nothing_already_written() {
-        let mut t = Tracker::new(&fixture("claude-projects"));
+        let mut t = Tracker::new(&fixture("claude-projects"), None);
         assert!(t.active());
         let mut u = Usage::default();
         t.poll(&mut u);
@@ -217,7 +230,7 @@ mod tests {
     #[test]
     fn counts_each_response_once_with_its_cache_tokens() {
         let scratch = Scratch::copy_of("claude-projects");
-        let mut t = Tracker::new(&scratch.0);
+        let mut t = Tracker::new(&scratch.0, None);
         let mut u = Usage::default();
         t.poll(&mut u);
 
@@ -246,7 +259,7 @@ mod tests {
     #[test]
     fn a_new_transcript_is_read_from_its_start() {
         let scratch = Scratch::copy_of("claude-projects");
-        let mut t = Tracker::new(&scratch.0);
+        let mut t = Tracker::new(&scratch.0, None);
         let mut u = Usage::default();
         t.poll(&mut u);
 
@@ -275,7 +288,7 @@ mod tests {
         let scratch = Scratch::copy_of("claude-projects");
         let session = scratch.0.join("-home-u-proj/s1.jsonl");
         append(&session, &assistant("msg_e", 7, 3));
-        let mut t = Tracker::new(&scratch.0);
+        let mut t = Tracker::new(&scratch.0, None);
         let mut u = Usage::default();
         t.poll(&mut u);
 
@@ -290,19 +303,49 @@ mod tests {
         let mut recent = VecDeque::new();
         let mut u = Usage::default();
         let no_usage = r#"{"message":{"id":"msg_g","usage":null},"type":"assistant"}"#;
-        process_line(no_usage.as_bytes(), &mut u, &mut recent, true);
+        process_line(no_usage.as_bytes(), &mut u, &mut recent, Counting::Live);
         process_line(
             assistant("msg_g", 4, 2).as_bytes(),
             &mut u,
             &mut recent,
-            true,
+            Counting::Live,
         );
         assert_eq!(tokens(&u), (104, 2));
     }
 
     #[test]
+    fn startup_keeps_the_responses_made_after_the_collector_stopped() {
+        let scratch = Scratch::copy_of("claude-projects");
+        let session = scratch.0.join("-home-u-proj/s1.jsonl");
+        let at = |id: &str, time: &str, input| {
+            assistant(id, input, 1).replacen('{', &format!(r#"{{"timestamp":"{time}","#), 1)
+        };
+        append(&session, &at("msg_h", "2026-11-30T16:00:00.000Z", 1));
+        append(&session, &at("msg_i", "2026-11-30T16:00:07.500Z", 2));
+        append(&session, &at("msg_i", "2026-11-30T16:00:07.500Z", 2));
+        let mut t = Tracker::new(&scratch.0, Some(1_796_054_405));
+        let mut u = Usage::default();
+        t.poll(&mut u);
+        assert_eq!(
+            u.missed,
+            vec![Response {
+                at: 1_796_054_407,
+                input: 102,
+                output: 1
+            }]
+        );
+        assert_eq!(tokens(&u), (0, 0));
+
+        append(&session, &at("msg_i", "2026-11-30T16:00:07.500Z", 2));
+        append(&session, &at("msg_j", "2026-11-30T16:01:00.000Z", 3));
+        t.poll(&mut u);
+        assert_eq!(tokens(&u), (103, 1), "later responses count live, once");
+        assert_eq!(u.missed.len(), 1);
+    }
+
+    #[test]
     fn missing_dir_is_inactive_and_harmless() {
-        let mut t = Tracker::new(Path::new("/nonexistent/claude/projects"));
+        let mut t = Tracker::new(Path::new("/nonexistent/claude/projects"), None);
         assert!(!t.active());
         let mut u = Usage::default();
         t.poll(&mut u);
