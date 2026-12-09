@@ -137,53 +137,26 @@ impl Writer {
     }
 
     pub fn fan_last_nonzero(&self) -> rusqlite::Result<HashMap<(String, String), i64>> {
-        let mut buckets: HashMap<i64, (String, String, i64)> = HashMap::new();
+        let mut out: HashMap<(String, String), i64> = HashMap::new();
         for table in [
             "main.sensor_rollups",
             "live.sensor_rollups",
             "live.staged_sensor_rollups",
         ] {
             let mut stmt = self.conn.prepare(&format!(
-                "SELECT s.id, s.chip, s.label, max(r.ts)
+                "SELECT s.chip, s.label, max(r.ts)
                  FROM {table} r
                  JOIN main.sensors s ON s.id = r.sensor_id
                  WHERE s.kind = 'fan' AND r.peak > 0
                  GROUP BY s.id"
             ))?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             for row in rows {
-                let (id, chip, label, ts): (i64, String, String, i64) = row?;
-                buckets
-                    .entry(id)
-                    .and_modify(|prev| prev.2 = prev.2.max(ts))
-                    .or_insert((chip, label, ts));
+                let (chip, label, ts): (String, String, i64) = row?;
+                out.entry((chip, label))
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
             }
-        }
-        let mut out = HashMap::with_capacity(buckets.len());
-        for (id, (chip, label, bucket_ts)) in buckets {
-            let mut exact = bucket_ts;
-            for table in [
-                "main.sensor_samples",
-                "live.sensor_samples",
-                "live.staged_sensor_samples",
-            ] {
-                let ts: Option<i64> = self
-                    .conn
-                    .query_row(
-                        &format!(
-                            "SELECT ts FROM {table}
-                             WHERE sensor_id = ?1 AND ts >= ?2 AND ts < ?3 AND value > 0
-                             ORDER BY ts DESC LIMIT 1"
-                        ),
-                        (id, bucket_ts, bucket_ts + SENSOR_ROLLUP_SECS),
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(ts) = ts {
-                    exact = exact.max(ts);
-                }
-            }
-            out.insert((chip, label), exact);
         }
         Ok(out)
     }
@@ -886,7 +859,7 @@ mod tests {
         .unwrap();
         w.write(
             &Sample {
-                ts: 1245,
+                ts: 1200,
                 dt_ms: 5000,
                 sensors: vec![(1, 3100.0)],
                 ..Default::default()
@@ -898,7 +871,7 @@ mod tests {
         let fans = w.fan_last_nonzero().unwrap();
         assert_eq!(
             fans,
-            HashMap::from([(("dell".into(), "CPU Fan".into()), 1245)])
+            HashMap::from([(("dell".into(), "CPU Fan".into()), 1200)])
         );
     }
 }
