@@ -79,8 +79,13 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         sys::page_size(),
         Agents::new(&AgentDirs::from_env(), stopped_at),
     );
+    let now = sys::wall_secs();
+    let active_fans = writer.fan_last_nonzero()?;
     sampler.set_interval(interval);
+    sampler.set_fan_retention(retention);
+    sampler.seed_fans(active_fans, now);
     writer.register_sensors(&sampler.discovery.sensors)?;
+    sampler.clear_sensors_changed();
     if let Some(after) = stopped_at {
         let missed = sampler.missed_token_samples(after, through, interval);
         if let Err(e) = writer.write_missed(&missed) {
@@ -112,16 +117,26 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             sampler.reset_baselines();
         }
         if ts >= next_discover || (gap && last.is_some()) || sampler.has_new_sources() {
-            sampler.rediscover();
+            sampler.rediscover_at(Some(ts));
             if let Err(e) = writer.register_sensors(&sampler.discovery.sensors) {
                 eprintln!("opto-collect: registering sensors: {e}");
+            } else {
+                sampler.clear_sensors_changed();
             }
             next_discover = ts + REDISCOVER_SECS;
         }
         let result = match sampler.take(ts, dt_ms) {
-            Ok(()) => writer
-                .write(&sampler.sample, sampler.procs.nonzero())
-                .map_err(|e| format!("writing sample: {e}")),
+            Ok(()) => (|| -> Result<(), String> {
+                if sampler.sensors_changed() {
+                    writer
+                        .register_sensors(&sampler.discovery.sensors)
+                        .map_err(|e| format!("registering sensors: {e}"))?;
+                    sampler.clear_sensors_changed();
+                }
+                writer
+                    .write(&sampler.sample, sampler.procs.nonzero())
+                    .map_err(|e| format!("writing sample: {e}"))
+            })(),
             Err(e) => Err(format!("sampling: {e}")),
         };
         // a lost sample must not be folded into the next interval's deltas

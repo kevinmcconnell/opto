@@ -45,13 +45,14 @@ pub struct CoreFreq {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Discovery {
     pub sensors: Vec<SensorSource>,
+    pub dormant_fans: Vec<SensorSource>,
     pub core_freqs: Vec<CoreFreq>,
     pub net_ifaces: Vec<String>,
     pub disks: Vec<String>,
 }
 
 pub fn discover(root: &Path) -> Discovery {
-    let mut sensors = hwmon_sensors(root);
+    let (mut sensors, dormant_fans) = hwmon_sensors(root);
     sensors.extend(gpu_busy_sensors(root));
     sensors.extend(battery_sensors(root));
     let core_freqs = core_freqs(root);
@@ -60,6 +61,7 @@ pub fn discover(root: &Path) -> Discovery {
     }
     Discovery {
         sensors,
+        dormant_fans,
         core_freqs,
         net_ifaces: entries_with_device(&root.join("sys/class/net")),
         disks: entries_with_device(&root.join("sys/block")),
@@ -109,7 +111,7 @@ fn link_name(path: &Path) -> Option<String> {
     Some(target.file_name()?.to_string_lossy().into_owned())
 }
 
-fn hwmon_sensors(root: &Path) -> Vec<SensorSource> {
+fn hwmon_sensors(root: &Path) -> (Vec<SensorSource>, Vec<SensorSource>) {
     let chips: Vec<(String, PathBuf, Option<String>)> =
         sorted_entries(&root.join("sys/class/hwmon"))
             .into_iter()
@@ -134,8 +136,10 @@ fn hwmon_sensors(root: &Path) -> Vec<SensorSource> {
     named.sort_by(|a, b| natural_cmp(&a.0, &b.0));
 
     let mut out = Vec::new();
+    let mut dormant_fans = Vec::new();
     for (chip, dir) in named {
         let mut chip_sensors = Vec::new();
+        let mut chip_dormant = Vec::new();
         for (file, path) in sorted_entries(dir) {
             let (prefix, kind, scale) = if file.starts_with("temp") {
                 ("temp", SensorKind::Temp, 0.001)
@@ -154,30 +158,33 @@ fn hwmon_sensors(root: &Path) -> Vec<SensorSource> {
             let Some(value) = read_number(&path) else {
                 continue;
             };
-            let disconnected = match kind {
+            let dormant = match kind {
+                SensorKind::Fan if value < 0 => continue,
                 SensorKind::Fan => value == 0,
-                _ => value < MIN_PLAUSIBLE_MILLIDEGREES,
+                _ if value < MIN_PLAUSIBLE_MILLIDEGREES => continue,
+                _ => false,
             };
-            if disconnected {
-                continue;
-            }
             let label = read_trimmed(&dir.join(format!("{prefix}{index}_label")))
                 .unwrap_or_else(|| format!("{prefix}{index}"));
             let order = (prefix, index.parse::<u32>().unwrap_or(0));
-            chip_sensors.push((
-                order,
-                SensorSource {
-                    kind,
-                    chip: chip.clone(),
-                    label,
-                    reading: Reading::File { path, scale },
-                },
-            ));
+            let source = SensorSource {
+                kind,
+                chip: chip.clone(),
+                label,
+                reading: Reading::File { path, scale },
+            };
+            if dormant {
+                chip_dormant.push((order, source));
+            } else {
+                chip_sensors.push((order, source));
+            }
         }
         chip_sensors.sort_by(|a, b| a.0.cmp(&b.0));
+        chip_dormant.sort_by(|a, b| a.0.cmp(&b.0));
         out.extend(chip_sensors.into_iter().map(|(_, s)| s));
+        dormant_fans.extend(chip_dormant.into_iter().map(|(_, s)| s));
     }
-    out
+    (out, dormant_fans)
 }
 
 fn gpu_busy_sensors(root: &Path) -> Vec<SensorSource> {
@@ -313,5 +320,19 @@ mod tests {
     #[test]
     fn missing_root_is_empty() {
         assert_eq!(discover(Path::new("/nonexistent")), Discovery::default());
+    }
+
+    #[test]
+    fn zero_rpm_fans_are_discovered_as_dormant() {
+        let d = amd();
+        let dormant: Vec<_> = d
+            .dormant_fans
+            .iter()
+            .map(|s| (s.kind, s.chip.as_str(), s.label.as_str()))
+            .collect();
+        assert_eq!(
+            dormant,
+            vec![(SensorKind::Fan, "amdgpu:0000:03:00.0", "fan1")]
+        );
     }
 }

@@ -4,6 +4,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use opto_core::SensorKind;
+
 use crate::agents::Agents;
 use crate::discover::{Discovery, Reading, discover};
 use crate::parse::{self, CpuTimes, PidStat};
@@ -247,6 +249,9 @@ pub struct Sampler {
     agent_sources: usize,
     tokens_since: Option<i64>,
     interval: Option<i64>,
+    fan_last_nonzero: HashMap<(String, String), i64>,
+    fan_retention: Option<i64>,
+    sensors_changed: bool,
     pub discovery: Discovery,
     pub procs: ProcTracker,
     pub sample: Sample,
@@ -284,6 +289,9 @@ impl Sampler {
             agent_sources: 0,
             tokens_since: None,
             interval: None,
+            fan_last_nonzero: HashMap::new(),
+            fan_retention: None,
+            sensors_changed: false,
             discovery: Discovery::default(),
             procs: ProcTracker::default(),
             sample: Sample::default(),
@@ -293,9 +301,26 @@ impl Sampler {
     }
 
     pub fn rediscover(&mut self) {
+        self.rediscover_at(None);
+    }
+
+    pub fn rediscover_at(&mut self, now: Option<i64>) {
         self.discovery = discover(&self.root);
+        if let Some(ts) = now {
+            for src in &self.discovery.sensors {
+                if src.kind == SensorKind::Fan {
+                    record_fan_nonzero(&mut self.fan_last_nonzero, &src.chip, &src.label, ts);
+                }
+            }
+            if let Some(retention) = self.fan_retention {
+                self.fan_last_nonzero
+                    .retain(|_, last| ts.saturating_sub(*last) < retention);
+            }
+        }
+        self.promote_active_fans(now);
         self.discovery.sensors.extend(self.agents.sources());
         self.agent_sources = self.agents.source_count();
+        self.sensors_changed = true;
         let freqs = &self.discovery.core_freqs;
         let cpus = freqs.iter().map(|c| c.cpu + 1).max().unwrap_or(0);
         let cores = freqs.iter().map(|c| c.core + 1).max().unwrap_or(0);
@@ -305,6 +330,61 @@ impl Sampler {
         self.net.set_names(&self.discovery.net_ifaces);
         self.disk.set_names(&self.discovery.disks);
         self.procs.totals.clear();
+    }
+
+    pub fn set_fan_retention(&mut self, secs: i64) {
+        self.fan_retention = Some(secs);
+    }
+
+    pub fn seed_fans(&mut self, fans: HashMap<(String, String), i64>, now: i64) {
+        for (key, ts) in fans {
+            self.fan_last_nonzero
+                .entry(key)
+                .and_modify(|prev| *prev = (*prev).max(ts))
+                .or_insert(ts);
+        }
+        for src in &self.discovery.sensors {
+            if src.kind == SensorKind::Fan {
+                record_fan_nonzero(&mut self.fan_last_nonzero, &src.chip, &src.label, now);
+            }
+        }
+        self.promote_active_fans(Some(now));
+    }
+
+    pub fn sensors_changed(&self) -> bool {
+        self.sensors_changed
+    }
+
+    pub fn clear_sensors_changed(&mut self) {
+        self.sensors_changed = false;
+    }
+
+    fn promote_active_fans(&mut self, now: Option<i64>) {
+        let mut i = 0;
+        while i < self.discovery.dormant_fans.len() {
+            let active = {
+                let src = &self.discovery.dormant_fans[i];
+                match now {
+                    Some(ts) => fan_active(
+                        &self.fan_last_nonzero,
+                        self.fan_retention,
+                        &src.chip,
+                        &src.label,
+                        ts,
+                    ),
+                    None => self
+                        .fan_last_nonzero
+                        .contains_key(&(src.chip.clone(), src.label.clone())),
+                }
+            };
+            if active {
+                let src = self.discovery.dormant_fans.remove(i);
+                self.discovery.sensors.push(src);
+                self.sensors_changed = true;
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// The seconds between samples. Agent tokens read after a longer gap, such as a
@@ -436,7 +516,47 @@ impl Sampler {
                 }
             };
             if let Some(v) = value {
-                s.sensors.push((i, v));
+                if src.kind == SensorKind::Fan {
+                    if v > 0.0 {
+                        record_fan_nonzero(&mut self.fan_last_nonzero, &src.chip, &src.label, ts);
+                        s.sensors.push((i, v));
+                    } else if v == 0.0
+                        && (self.fan_retention.is_none()
+                            || fan_active(
+                                &self.fan_last_nonzero,
+                                self.fan_retention,
+                                &src.chip,
+                                &src.label,
+                                ts,
+                            ))
+                    {
+                        s.sensors.push((i, 0.0));
+                    }
+                } else {
+                    s.sensors.push((i, v));
+                }
+            }
+        }
+        let mut i = 0;
+        while i < self.discovery.dormant_fans.len() {
+            let value = match &self.discovery.dormant_fans[i].reading {
+                Reading::File { path, scale } => read_into(path, &mut self.buf)
+                    .ok()
+                    .and_then(|()| parse::parse_i64(parse::trim(&self.buf)))
+                    .map(|v| v as f64 * scale),
+                _ => None,
+            };
+            if let Some(v) = value
+                && v > 0.0
+            {
+                let src = self.discovery.dormant_fans.remove(i);
+                record_fan_nonzero(&mut self.fan_last_nonzero, &src.chip, &src.label, ts);
+                let idx = self.discovery.sensors.len();
+                self.discovery.sensors.push(src);
+                s.sensors.push((idx, v));
+                self.sensors_changed = true;
+            } else {
+                i += 1;
             }
         }
         if token_ms.is_some() {
@@ -475,6 +595,26 @@ impl Sampler {
         self.procs.finish(uptime_ticks);
         Ok(())
     }
+}
+
+fn record_fan_nonzero(fans: &mut HashMap<(String, String), i64>, chip: &str, label: &str, ts: i64) {
+    let key = (chip.to_string(), label.to_string());
+    fans.entry(key)
+        .and_modify(|prev| *prev = (*prev).max(ts))
+        .or_insert(ts);
+}
+
+fn fan_active(
+    fans: &HashMap<(String, String), i64>,
+    retention: Option<i64>,
+    chip: &str,
+    label: &str,
+    now: i64,
+) -> bool {
+    let Some(&last) = fans.get(&(chip.to_string(), label.to_string())) else {
+        return false;
+    };
+    retention.is_none_or(|r| now.saturating_sub(last) < r)
 }
 
 #[cfg(test)]
@@ -826,5 +966,105 @@ mod tests {
         assert_eq!(second.disk_write, Some(0));
         assert!(second.sensors.contains(&(codex_input, 0.0)));
         assert!(second.sensors.contains(&(claude_output, 0.0)));
+    }
+
+    fn temp_fan_root(name: &str, rpm: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("opto-fan-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc = root.join("proc");
+        std::fs::create_dir_all(proc.join("net")).unwrap();
+        std::fs::write(proc.join("stat"), "cpu  1 0 1 10 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(proc.join("loadavg"), "0.10 0.10 0.10 1/10 1\n").unwrap();
+        std::fs::write(
+            proc.join("meminfo"),
+            "MemTotal: 1000 kB\nMemAvailable: 500 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+        )
+        .unwrap();
+        std::fs::write(proc.join("net/dev"), "Inter-|\n face |\n").unwrap();
+        std::fs::write(proc.join("diskstats"), "").unwrap();
+        std::fs::write(proc.join("uptime"), "100.0 100.0\n").unwrap();
+
+        let hwmon = root.join("sys/class/hwmon/hwmon0");
+        std::fs::create_dir_all(&hwmon).unwrap();
+        std::fs::write(hwmon.join("name"), "dell_ddv\n").unwrap();
+        std::fs::write(hwmon.join("fan1_label"), "CPU Fan\n").unwrap();
+        let fan_path = hwmon.join("fan1_input");
+        std::fs::write(&fan_path, format!("{rpm}\n")).unwrap();
+        (root, fan_path)
+    }
+
+    #[test]
+    fn dormant_fan_activates_on_nonzero_and_survives_rediscovery_until_expired() {
+        let (root, fan_path) = temp_fan_root("lifecycle", "0");
+        let mut s = Sampler::new(
+            &root,
+            100,
+            4096,
+            Agents::new(&crate::agents::AgentDirs::default(), None),
+        );
+        s.set_fan_retention(1000);
+        s.clear_sensors_changed();
+
+        assert!(s.discovery.sensors.is_empty());
+        assert_eq!(s.discovery.dormant_fans.len(), 1);
+
+        s.take(100, 0).unwrap();
+        assert!(s.sample.sensors.is_empty());
+        assert!(!s.sensors_changed());
+
+        std::fs::write(&fan_path, "3200\n").unwrap();
+        s.take(105, 5000).unwrap();
+        assert!(s.sensors_changed());
+        assert_eq!(s.discovery.sensors.len(), 1);
+        assert!(s.discovery.dormant_fans.is_empty());
+        assert_eq!(s.sample.sensors, vec![(0, 3200.0)]);
+        s.clear_sensors_changed();
+
+        std::fs::write(&fan_path, "0\n").unwrap();
+        s.take(110, 5000).unwrap();
+        assert_eq!(s.sample.sensors, vec![(0, 0.0)]);
+
+        s.rediscover_at(Some(400));
+        assert_eq!(s.discovery.sensors.len(), 1);
+        assert!(s.discovery.dormant_fans.is_empty());
+        s.take(405, 5000).unwrap();
+        assert_eq!(s.sample.sensors, vec![(0, 0.0)]);
+
+        s.take(1105, 5000).unwrap();
+        assert!(s.sample.sensors.is_empty());
+
+        s.rediscover_at(Some(1200));
+        assert!(s.discovery.sensors.is_empty());
+        assert_eq!(s.discovery.dormant_fans.len(), 1);
+
+        std::fs::write(&fan_path, "2800\n").unwrap();
+        s.take(1205, 5000).unwrap();
+        assert_eq!(s.discovery.sensors.len(), 1);
+        assert_eq!(s.sample.sensors, vec![(0, 2800.0)]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seeded_fan_starts_active_at_zero_rpm() {
+        let (root, _) = temp_fan_root("seeded", "0");
+        let mut s = Sampler::new(
+            &root,
+            100,
+            4096,
+            Agents::new(&crate::agents::AgentDirs::default(), None),
+        );
+        s.set_fan_retention(1000);
+        s.seed_fans(
+            HashMap::from([(("dell_ddv".into(), "CPU Fan".into()), 900)]),
+            1000,
+        );
+
+        assert_eq!(s.discovery.sensors.len(), 1);
+        assert!(s.discovery.dormant_fans.is_empty());
+        s.take(1005, 0).unwrap();
+        assert_eq!(s.sample.sensors, vec![(0, 0.0)]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
